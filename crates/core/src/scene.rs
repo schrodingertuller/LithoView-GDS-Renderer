@@ -142,7 +142,7 @@ impl Scene {
     /// [`Scene::build`] that gives up soon after `stop` is set, and that leaves out device
     /// regions if they take more than `max`. `frame`: see [`derive`].
     pub fn build_until(lib: &Library, tech: Tech, top: usize, stop: &AtomicBool, max: Effort, frame: Option<Rect>) -> Option<Scene> {
-        // Photonics maps have no transistor masks. Leave the drawn hierarchy and the opened cell.
+        // Photonics maps have no transistor masks. Leave the drawn hierarchy alone.
         let (mut lib, mut notes) = if tech.photonics {
             (lib.clone(), Vec::new())
         } else {
@@ -151,6 +151,8 @@ impl Scene {
         if stop.load(Relaxed) {
             return None;
         }
+        // `derive` rebuilds the library and records the opened cell as `tops[0]`.
+        // A photonics scene keeps the file, so that index would be a different cell.
         let top = if tech.photonics { top } else { lib.tops[0] };
         notes.extend(crate::custom::evaluate(&mut lib, &tech, top));
         let lib = Arc::new(lib);
