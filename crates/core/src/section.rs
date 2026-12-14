@@ -397,13 +397,9 @@ impl Section {
     pub fn name_at<'a>(&self, tech: &'a Tech, t: f64, z: f64) -> &'a str {
         match self.slabs.iter().rev().find(|b| b.contains(t, z)) {
             Some(b) => tech.find(&b.layer).map_or("", |l| &tech.layers[l].name),
-            None => tech.die_films().into_iter().find(|f| z >= f.z0 && z < f.z1).map(|f| f.name).unwrap_or(if z < -tech.sti() {
-                "Silicon substrate"
-            } else if z < 0.0 && !tech.photonics {
-                "Trench isolation (STI)"
-            } else {
-                "Dielectric"
-            }),
+            None if !tech.photonics && z < -tech.sti() => "Silicon substrate",
+            None if !tech.photonics && z < 0.0 => "Trench isolation (STI)",
+            None => "Dielectric",
         }
     }
 }
@@ -433,16 +429,12 @@ pub fn layout(sc: &Scene, s: &Section, o: &SectionOpts) -> (Vec<Prim>, f64) {
     let oxide = mix(o.background, OXIDE, 0.28);
     let silicon = mix(o.background, SILICON, 0.75);
     let sti = -sc.tech.sti();
-    let films = sc.tech.die_films();
-    if films.is_empty() {
+    // Photonics oxide is a real layer, so a full-width slab would cover the LC1 opening.
+    if !sc.tech.photonics {
         push_rect(0.0, s.length, lo, sti, silicon, 1.0, "silicon substrate".into());
         push_rect(0.0, s.length, sti, hi, oxide, 1.0, "dielectric".into());
         if sc.tech.sti() > 0.0 {
             push_rect(0.0, s.length, sti, 0.0, STI, 1.0, "trench isolation (STI)".into());
-        }
-    } else {
-        for f in &films {
-            push_rect(0.0, s.length, f.z0, f.z1, f.rgb, 0.9, format!("{} {:.3}–{:.3} µm", f.name, f.z0, f.z1));
         }
     }
     for b in &s.slabs {
