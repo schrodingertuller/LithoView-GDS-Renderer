@@ -119,7 +119,7 @@ For other processes, use one of these:
   - KLayout `.lyp`
   - Plain text: `name layer datatype`
 
-Photonics thicknesses are the targets in LIGENTEC's LNA1.5 Design Manual v1.1.2 (C. Op de Beeck, 30 September 2025): X1 silicon nitride 800 nm and the top oxides 650 nm and 4 µm (§2.1), X3 silicon nitride 350 nm (§2.2), lithium niobate 300 nm (§2.3), the LNA-M1 aluminum electrode 1 µm (§2.4), and the ATD/TRN etch 150 µm (§2.6). A layer the manual does not give a thickness, including the P1 heater metals, vias, pads and rib etch, is listed and not extruded. Pins and blockages stay in the top view.
+Photonics thicknesses are taken from LIGENTEC's LNA1.5 Design Manual v1.1.2. The §2.1 table gives X1 800 nm, TOX1 650 nm and TOX2 4000 nm; the cross-section figures label TOX2 as 6.0 µm and the bottom oxide as 4.0 µm. X3 is 350 nm (§2.2), lithium niobate 300 nm (§2.3), and the LNA-M1 electrode 1 µm (§2.4). Figure 7 (p. 21) labels the P1W film 0.445 µm, the P1WR routing metal 1.0 µm and the P1W via 0.9 µm. The pad layers are openings and have no film thickness. RIB and LC1 are named only in a spacing rule and have no thickness, so they are not extruded. Pins and blockages stay in the top view.
 
 - `--map 68/20=M1` for single layers.
 - `lithoview tech sky130 > my.json`, edit, then `--tech my.json`. This is the way to enter real thicknesses.

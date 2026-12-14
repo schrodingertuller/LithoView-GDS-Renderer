@@ -659,6 +659,7 @@ impl Tech {
         let mut cover = 0.0f64;
         let mut metal: Option<f64> = None;
         let mut prev_film: Option<String> = None;
+        let mut x1_top: Option<f64> = None;
         for (i, l) in self.layers.iter().enumerate() {
             let t = l.thickness;
             let push = |z0: f64, z1: f64| body(l, i, z0, z1, None, Part::Body);
@@ -677,6 +678,9 @@ impl Tech {
                     out.push(push(z0, z0 + t));
                     film = z0 + t;
                     cover = cover.max(film);
+                    if matches!(l.id.as_str(), "x1" | "x1p") {
+                        x1_top = Some(film);
+                    }
                     prev_film = Some(l.id.clone());
                 }
                 // ATD/TRN etch depth is into the chip. Other trenches, when a thickness
@@ -688,7 +692,11 @@ impl Tech {
                     out.push(push(z0, top.max(z0 + t)));
                 }
                 Kind::Heater => {
-                    let z0 = metal.unwrap_or(cover.max(film));
+                    // Figure 7: the P1W film sits 1.75 µm above X1. Later metals stack on that film.
+                    let z0 = match p1_above_x1(&l.id) {
+                        Some(gap) => x1_top.unwrap_or(film) + gap,
+                        None => metal.unwrap_or(cover.max(film)),
+                    };
                     out.push(push(z0, z0 + t));
                     metal = Some(z0 + t);
                 }
@@ -1031,9 +1039,19 @@ fn photonic_rank(kind: Kind, token: &str) -> u8 {
         Kind::Core => 1,
         Kind::Trench => 2,
         Kind::Cladding => 3,
-        Kind::Heater | Kind::Via | Kind::Pad => 4,
+        // P1 routing sits above the via; the heater film sits under it (Fig. 7).
+        Kind::Heater if matches!(token, "p1r" | "p1wr") => 6,
+        Kind::Via => 5,
+        Kind::Heater => 4,
+        Kind::Pad => 7,
         _ => 9,
     }
+}
+
+/// Vertical gap from the top of X1 to the bottom of the P1W film.
+/// Table §2.5: "X1 to P1W distance (nm) 1750". Figure 7 labels the same gap 1.75 µm.
+fn p1_above_x1(id: &str) -> Option<f64> {
+    matches!(id, "p1" | "p1p" | "p1w" | "p1wp").then_some(1.75)
 }
 
 /// Thickness in micrometres from LIGENTEC's LNA1.5 Design Manual v1.1.2
@@ -1043,9 +1061,11 @@ fn photonic_rank(kind: Kind, token: &str) -> u8 {
 /// * X3 silicon nitride 350 nm (§2.2).
 /// * LNA lithium niobate 300 nm (§2.3).
 /// * LNA-M1 aluminum 1000 nm (§2.4).
-/// * ATD etch depth 150 µm, which is the TRN trench (§2.6).
+/// * ATD etch depth 150 µm, which is the TRN trench (§2.6). Bottom oxide BOX is 4.0 µm (Figs. 1–3).
+/// * P1W film 0.445 µm, P1WR 1.0 µm, P1WVIA 0.9 µm (Fig. 7, p. 21). LNA-VIA 2.0 µm (Fig. 6, p. 19).
 ///
-/// P1, P1W, VIA, pads, RIB and LC1 have no thickness in that manual, so they stay 0.
+/// Pads, RIB and LC1 have no film thickness in that manual, so they stay 0.
+/// The §2.1 table says TOX2 is 4000 nm; the cross-section figures label it 6.0 µm. The table target is used.
 fn cited_um(token: &str, _kind: Kind, _source: &str) -> f64 {
     match token {
         "x1" | "x1p" => 0.8,
@@ -1054,7 +1074,13 @@ fn cited_um(token: &str, _kind: Kind, _source: &str) -> f64 {
         "lnam1" | "lnam1p" => 1.0,
         "tox1" => 0.65,
         "tox2" => 4.0,
+        "box" => 4.0,
         "trn" | "atd" => 150.0,
+        // Figure 7 labels. P1P/P1R/VIA are the AN800 names of P1W/P1WR/P1WVIA; see the layer table on pp. 27–28.
+        "p1" | "p1p" | "p1w" | "p1wp" => 0.445,
+        "p1r" | "p1wr" => 1.0,
+        "via" | "via1" | "p1wvia" => 0.9,
+        "lnam1via" => 2.0,
         _ => 0.0,
     }
 }
@@ -1138,9 +1164,10 @@ fn photonic_stack(rows: &[&MapEntry], source: &str) -> Result<(Tech, Vec<String>
     });
     let mut t = Tech {
         name: "photonic".into(),
-        description: "Photonics stack from layer names. Thicknesses are the targets in LIGENTEC's \
-LNA1.5 Design Manual v1.1.2: X1 800 nm, X3 350 nm, LNA 300 nm, LNA-M1 1000 nm, \
-TOX1 650 nm, TOX2 4 um, ATD/TRN etch 150 um. A thickness of 0 is not stated there and is not extruded."
+        description: "Photonics stack from layer names. Thicknesses are from LIGENTEC's LNA1.5 Design Manual v1.1.2: \
+X1 800 nm, X3 350 nm, LNA 300 nm, LNA-M1 1000 nm, TOX1 650 nm, TOX2 4000 nm (the figures label TOX2 6.0 um), \
+BOX 4.0 um, P1W 0.445 um, P1WR 1.0 um, P1WVIA 0.9 um, LNA-VIA 2.0 um, ATD/TRN etch 150 um. \
+A thickness of 0 is not stated there and is not extruded."
             .into(),
         gate_oxide: gox(),
         mim_dielectric: mimox(),
@@ -1479,9 +1506,12 @@ mod tests {
         assert!((layer((2, 0)).thickness - 0.8).abs() < 1e-12, "AN800 core is 800 nm");
         assert_eq!(layer((30, 0)).kind, Kind::Heater);
         assert_eq!(layer((32, 0)).kind, Kind::Heater);
-        assert_eq!(layer((30, 0)).thickness, 0.0, "P1 thickness is not published");
+        assert!((layer((30, 0)).thickness - 0.445).abs() < 1e-12, "Fig. 7 labels P1W 0.445 um");
         assert_eq!(layer((31, 0)).kind, Kind::Via);
+        assert!((layer((31, 0)).thickness - 0.9).abs() < 1e-12);
+        assert!((layer((32, 0)).thickness - 1.0).abs() < 1e-12);
         assert_eq!(layer((33, 0)).kind, Kind::Pad);
+        assert_eq!(layer((33, 0)).thickness, 0.0, "the pad is an opening, with no film thickness");
         assert_eq!(layer((50, 0)).kind, Kind::Trench);
         assert_eq!(layer((50, 0)).thickness, 0.0);
         assert!(t.lookup((2, 2)).is_none());
@@ -1524,7 +1554,7 @@ mod tests {
         assert!((th("lnap") - 0.3).abs() < 1e-12);
         assert!((th("lnam1p") - 1.0).abs() < 1e-12);
         assert!((th("trn") - 150.0).abs() < 1e-12);
-        assert_eq!(th("p1p"), 0.0);
+        assert!((th("p1p") - 0.445).abs() < 1e-12);
         assert_eq!(th("lc1"), 0.0);
         let span = |id: &str| {
             let i = t.index(id).unwrap();
@@ -1537,7 +1567,8 @@ mod tests {
         assert!(near(span("lnap"), (1.45, 1.75)), "{:?}", span("lnap"));
         assert!(near(span("lnam1p"), (1.75, 2.75)), "{:?}", span("lnam1p"));
         assert!(near(span("trn"), (1.75 - 150.0, 1.75)), "{:?}", span("trn"));
-        assert!(near(span("p1p"), (0.0, 0.0)), "{:?}", span("p1p"));
+        // X1 top is 0.8; Fig. 7 puts P1W 1.75 µm above X1.
+        assert!(near(span("p1p"), (2.55, 2.995)), "{:?}", span("p1p"));
         assert!(near(span("lc1"), (0.0, 0.0)), "{:?}", span("lc1"));
     }
 
@@ -1569,7 +1600,8 @@ mod tests {
         assert!(unknown.is_empty(), "{unknown:?}");
         assert!(t.photonics);
         t.validate().unwrap();
-        for id in ["box", "core", "trench", "clad", "heater"] {
+        assert!((t.layers[t.index("box").unwrap()].thickness - 4.0).abs() < 1e-12);
+        for id in ["core", "trench", "clad", "heater"] {
             assert_eq!(t.layers[t.index(id).unwrap()].thickness, 0.0, "{id}");
             let i = t.index(id).unwrap();
             let (z0, z1) = t.solids().into_iter().find(|s| s.layer == i).map(|s| (s.z0, s.z1)).unwrap();
