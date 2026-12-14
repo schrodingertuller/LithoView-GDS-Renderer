@@ -309,7 +309,7 @@ fn build(sc: &Scene, o: &ModelOpts) -> Result<Model> {
             meshes.push(t);
         }
     }
-    if o.substrate {
+    if o.substrate && !sc.tech.photonics {
         let r = to_model.rect(&region);
         let (lo, _) = sc.z_range(o.mask);
         let ring = [[r.x0 as i32, r.y0 as i32], [r.x1 as i32, r.y0 as i32], [r.x1 as i32, r.y1 as i32], [r.x0 as i32, r.y1 as i32]];

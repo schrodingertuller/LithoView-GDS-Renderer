@@ -397,8 +397,8 @@ impl Section {
     pub fn name_at<'a>(&self, tech: &'a Tech, t: f64, z: f64) -> &'a str {
         match self.slabs.iter().rev().find(|b| b.contains(t, z)) {
             Some(b) => tech.find(&b.layer).map_or("", |l| &tech.layers[l].name),
-            None if z < -tech.sti() => "Silicon substrate",
-            None if z < 0.0 => "Trench isolation (STI)",
+            None if !tech.photonics && z < -tech.sti() => "Silicon substrate",
+            None if !tech.photonics && z < 0.0 => "Trench isolation (STI)",
             None => "Dielectric",
         }
     }
@@ -429,9 +429,14 @@ pub fn layout(sc: &Scene, s: &Section, o: &SectionOpts) -> (Vec<Prim>, f64) {
     let oxide = mix(o.background, OXIDE, 0.28);
     let silicon = mix(o.background, SILICON, 0.75);
     let sti = -sc.tech.sti();
-    push_rect(0.0, s.length, lo, sti, silicon, 1.0, "silicon substrate".into());
-    push_rect(0.0, s.length, sti, hi, oxide, 1.0, "dielectric".into());
-    push_rect(0.0, s.length, sti, 0.0, STI, 1.0, "trench isolation (STI)".into());
+    // Photonics oxide is a real layer, so a full-width slab would cover the LC1 opening.
+    if !sc.tech.photonics {
+        push_rect(0.0, s.length, lo, sti, silicon, 1.0, "silicon substrate".into());
+        push_rect(0.0, s.length, sti, hi, oxide, 1.0, "dielectric".into());
+        if sc.tech.sti() > 0.0 {
+            push_rect(0.0, s.length, sti, 0.0, STI, 1.0, "trench isolation (STI)".into());
+        }
+    }
     for b in &s.slabs {
         let l = &sc.tech.layers[sc.solids[b.solid].layer];
         let t = format!("{}: {:.3} to {:.3} um (top {:.3} to {:.3}), z {:.3} to {:.3} um", l.name, b.t0, b.t1, b.t0_top, b.t1_top, b.z0, b.z1);
@@ -577,6 +582,7 @@ mod tests {
             substrate: 1.0,
             bare_active: None,
             translucent: false,
+            photonics: false,
             layers,
         };
         tech.complete();
@@ -707,6 +713,7 @@ mod tests {
             substrate: 1.0,
             bare_active: None,
             translucent: false,
+            photonics: false,
             layers: vec![layer("met1", 0.2, "1/0", 80.0, None)],
         };
         tech.complete();

@@ -112,16 +112,19 @@ Built in: `sky130`, `gf180mcu`, `ihp-sg13g2` and `generic`. The right one is cho
 
 For other processes, use one of these:
 
-- `--layermap file`. Names are translated to generic layers and a stack with typical thicknesses is built from them. Accepted formats:
+- `--layermap file`. Names are translated to generic layers and a stack with typical thicknesses is built from them. A map whose names are not wells, active, poly, contacts or metals is a photonics stack: transistor extraction is skipped, and core, cladding, heater metal and trenches are stacked from the names. Accepted formats:
   - Cadence Virtuoso stream map: `layer purpose stream datatype`, for example `METAL1 drawing 31 0`
   - Virtuoso technology file with a `streamLayers( ... )` section
   - Innovus stream-out map
   - KLayout `.lyp`
   - Plain text: `name layer datatype`
+
+Photonics thicknesses are taken from LIGENTEC's LNA1.5 Design Manual v1.1.2. The §2.1 table gives X1 800 nm, TOX1 650 nm and TOX2 4000 nm; the cross-section figures label TOX2 as 6.0 µm and the bottom oxide as 4.0 µm. X3 is 350 nm (§2.2), lithium niobate 300 nm (§2.3), and the LNA-M1 electrode 1 µm (§2.4). Figure 7 (p. 21) labels the P1W film 0.445 µm, the P1WR routing metal 1.0 µm and the P1W via 0.9 µm. The pad layers are openings and have no film thickness. RIB and LC1 are named only in a spacing rule and have no thickness, so they are not extruded. Pins and blockages stay in the top view.
+
 - `--map 68/20=M1` for single layers.
 - `lithoview tech sky130 > my.json`, edit, then `--tech my.json`. This is the way to enter real thicknesses.
 
-Layers without a place in the stack are drawn in the top view only.
+Layers without a place in the stack, including photonics pins and blockages, are drawn in the top view only.
 
 ### Colours
 
@@ -152,7 +155,7 @@ Measured on an i7-14700KF and RTX 4070 Ti SUPER. Top and 3D are software renders
 - GDSII only (`.gds`, `.gds.gz`). Convert OASIS with KLayout first.
 - Shapes are the drawn mask shapes, extruded with flat tops. A layer may set a sidewall angle in degrees from vertical (0 is vertical; a positive angle insets the top, and the drawn polygon is the bottom face) and an etch depth for a partial etch, which leaves a vertical foot under the sloped step. Spacers, LDD, silicide, lens effects and other topography are not modelled.
 - In 3D, a contact or via is matched to poly or a MiM plate only within its own cell. Otherwise it runs down to the default surface, through the poly. Sections resolve this across cells.
-- A layer map carries no thicknesses, so heights of other processes are typical values until you set them.
+- A layer map carries no thicknesses. CMOS heights of other processes are typical values until you set them. In a photonics stack, a layer without a published thickness is not extruded until you set it.
 - Bipolar, high-voltage and other special devices are shown with the MOS rules above.
 - The HTML viewer holds the whole selected cell; choose a smaller cell with `--cell` to export less.
 

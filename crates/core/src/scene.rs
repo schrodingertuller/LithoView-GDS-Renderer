@@ -6,8 +6,10 @@
 
 use crate::gds::Library;
 use crate::geom::{point_in_poly, Pt, Rect, Xf};
-use crate::devices::{derive, Doping, CODES, DERIVED};
-use crate::tech::{Kind, Part as Role, Solid, Tech, MAX_SOLIDS};
+use crate::devices::{derive, extents, Doping, CODES, DERIVED};
+use crate::gds::LayerKey;
+use crate::region::Region;
+use crate::tech::{parse_key, Kind, Part as Role, Solid, Tech, MAX_SOLIDS};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -110,8 +112,15 @@ impl Scene {
     /// Derives the device regions below `top` and prepares the result for rendering.
     /// `lib` is the file as drawn; the scene holds its own version of the hierarchy.
     pub fn build(lib: &Library, tech: Tech, top: usize) -> Scene {
-        let (lib, notes) = derive(lib, &tech, top);
-        let top = lib.tops[0];
+        // Photonics maps have no transistor masks. Leave the drawn hierarchy alone.
+        let (mut lib, notes) = if tech.photonics { (lib.clone(), Vec::new()) } else { derive(lib, &tech, top) };
+        if tech.photonics {
+            // BOX covers the die. TOX is the same outline with LC1 removed.
+            cover_with_oxide(&mut lib, &tech, top);
+        }
+        // `derive` rebuilds the library and records the opened cell as `tops[0]`.
+        // A photonics scene keeps the file, so that index would be a different cell.
+        let top = if tech.photonics { top } else { lib.tops[0] };
         let lib = Arc::new(lib);
         let has = |id: &str| lib.layer_counts().keys().any(|k| tech.lookup(*k).is_some_and(|l| tech.layers[l].id == id));
         let doping = Doping::of(&tech, has("nimplant"), has("pimplant"));
@@ -205,15 +214,21 @@ impl Scene {
         }
     }
     /// Height range of the given solids where the top cell uses them, plus substrate.
+    /// A photonics view stops at the buried oxide and the top cladding. It does not
+    /// add the CMOS wafer, and it ignores the 150 µm singulation etch.
     pub fn z_range(&self, mask: u64) -> (f64, f64) {
-        let (mut lo, mut hi) = (-self.tech.sti(), 0.1f64);
+        let photonics = self.tech.photonics;
+        let (mut lo, mut hi) = if photonics { (0.0, 0.0) } else { (-self.tech.sti(), 0.1f64) };
         for (i, s) in self.solids.iter().enumerate().filter(|(_, s)| s.z1 > s.z0) {
+            if photonics && matches!(self.tech.layers[s.layer].id.as_str(), "trn" | "atd") {
+                continue;
+            }
             if (mask & self.top_cell().mask) >> i & 1 == 1 {
                 lo = lo.min(s.z0);
                 hi = hi.max(s.z1);
             }
         }
-        (lo - self.tech.substrate, hi)
+        if photonics { (lo, hi.max(lo + 0.1)) } else { (lo - self.tech.substrate, hi) }
     }
     pub fn dbu(&self) -> f64 {
         self.lib.dbu_um
@@ -235,6 +250,83 @@ pub fn array_rect(b: &Rect, col: [f64; 2], row: [f64; 2], c: (u32, u32), r: (u32
         }
     }
     out
+}
+
+/// Covers the opened cell with the buried oxide, and with the top oxides minus LC1.
+///
+/// The LNA1.5 manual does not define LC1. The only mention is a spacing rule on page 38.
+/// LC1 is treated as an opening in TOX1 and TOX2, not in the buried oxide, and it is not
+/// given a thickness of its own.
+fn cover_with_oxide(lib: &mut Library, tech: &Tech, top: usize) {
+    let gds = |id: &str| tech.layers.iter().find(|l| l.id == id).and_then(|l| l.gds.first()).and_then(|g| parse_key(g));
+    let Some(box_key) = gds("box") else { return };
+    let tox: Vec<LayerKey> = ["tox1", "tox2"].into_iter().filter_map(gds).collect();
+    if tox.is_empty() {
+        return;
+    }
+    let extent = extents(lib, |_| true);
+    let b = extent.get(top).copied().unwrap_or(Rect::EMPTY);
+    if b.is_empty() {
+        return;
+    }
+    let (x0, y0, x1, y1) = (b.x0.floor() as i32, b.y0.floor() as i32, b.x1.ceil() as i32, b.y1.ceil() as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    lib.cells[top].add_rect(box_key, x0, y0, x1, y1);
+    let frame = vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    let lc: Vec<LayerKey> = tech.layers.iter().filter(|l| l.id == "lc1").flat_map(|l| l.gds.iter().filter_map(|g| parse_key(g))).collect();
+    let mut holes = Vec::new();
+    if !lc.is_empty() {
+        gather_openings(lib, top, &Xf::ID, &lc, &mut holes, &mut 100_000);
+    }
+    let rings = if holes.is_empty() {
+        vec![frame]
+    } else {
+        Region::union([&frame[..]]).split(&holes).1.simple()
+    };
+    for key in tox {
+        for ring in &rings {
+            if ring.len() >= 3 {
+                lib.cells[top].add(key, ring);
+            }
+        }
+    }
+}
+
+fn gather_openings(lib: &Library, cell: usize, xf: &Xf, keys: &[LayerKey], out: &mut Vec<Vec<Pt>>, budget: &mut i32) {
+    if *budget <= 0 {
+        return;
+    }
+    let c = &lib.cells[cell];
+    for set in &c.sets {
+        if !keys.contains(&set.key) {
+            continue;
+        }
+        for i in 0..set.len() {
+            if *budget <= 0 {
+                return;
+            }
+            *budget -= 1;
+            let p = set.poly(i);
+            out.push(p.iter().map(|q| {
+                let (x, y) = xf.apply(q[0] as f64, q[1] as f64);
+                [x.round() as i32, y.round() as i32]
+            }).collect());
+        }
+    }
+    for r in &c.refs {
+        let cols = r.cols.max(1);
+        let rows = r.rows.max(1);
+        for i in 0..cols {
+            for j in 0..rows {
+                let dx = r.col[0] * i as f64 + r.row[0] * j as f64;
+                let dy = r.col[1] * i as f64 + r.row[1] * j as f64;
+                let placed = xf.mul(&r.xf.shifted(dx, dy));
+                gather_openings(lib, r.cell as usize, &placed, keys, out, budget);
+            }
+        }
+    }
 }
 
 fn merge(into: &mut Vec<Cov>, k: &Cov) {
