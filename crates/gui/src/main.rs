@@ -1177,8 +1177,15 @@ impl App {
             ));
         };
         paint.rect_filled(rect, 0.0, rgb(litho_core::image::mix(BG, OXIDE, 0.22)));
-        fill(0.0, s.length, lo, 0.0f64.min(hi), rgb(STI));
-        fill(0.0, s.length, lo, (-sc.tech.sti()).min(hi), rgb(litho_core::image::mix(BG, SILICON, 0.6)));
+        let films = sc.tech.die_films();
+        if films.is_empty() {
+            fill(0.0, s.length, lo, 0.0f64.min(hi), rgb(STI));
+            fill(0.0, s.length, lo, (-sc.tech.sti()).min(hi), rgb(litho_core::image::mix(BG, SILICON, 0.6)));
+        } else {
+            for f in films {
+                fill(0.0, s.length, f.z0, f.z1, rgb(f.rgb));
+            }
+        }
         for b in &s.slabs {
             trap(b, rgb(sc.tech.rgb(sc.solids[b.solid].layer)));
         }

@@ -208,15 +208,25 @@ impl Scene {
         }
     }
     /// Height range of the given solids where the top cell uses them, plus substrate.
+    /// A photonics view stops at the buried oxide and the top cladding. It does not
+    /// add the CMOS wafer, and it ignores the 150 µm singulation etch.
     pub fn z_range(&self, mask: u64) -> (f64, f64) {
-        let (mut lo, mut hi) = (-self.tech.sti(), 0.1f64);
+        let photonics = self.tech.photonics;
+        let (mut lo, mut hi) = if photonics { (0.0, 0.0) } else { (-self.tech.sti(), 0.1f64) };
         for (i, s) in self.solids.iter().enumerate().filter(|(_, s)| s.z1 > s.z0) {
+            if photonics && matches!(self.tech.layers[s.layer].id.as_str(), "trn" | "atd") {
+                continue;
+            }
             if (mask & self.top_cell().mask) >> i & 1 == 1 {
                 lo = lo.min(s.z0);
                 hi = hi.max(s.z1);
             }
         }
-        (lo - self.tech.substrate, hi)
+        for film in self.tech.die_films() {
+            lo = lo.min(film.z0);
+            hi = hi.max(film.z1);
+        }
+        if photonics { (lo, hi.max(lo + 0.1)) } else { (lo - self.tech.substrate, hi) }
     }
     pub fn dbu(&self) -> f64 {
         self.lib.dbu_um

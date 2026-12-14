@@ -155,6 +155,23 @@ pub struct Tech {
 fn is_false(v: &bool) -> bool {
     !*v
 }
+
+/// Buried oxide under X1. Figures 1–3 label "Bottom oxide (BOX) 4.0 μm".
+const BOX_UM: f64 = 4.0;
+/// Page 10 table: "Top Oxide 1 thickness TOX1 (nm) | 650 ± 100".
+const TOX1_UM: f64 = 0.65;
+/// Page 10 table: "Top Oxide 2 thickness TOX2 (nm) | 4000".
+/// Figures 1, 2, 3, 5 and 6 label this film 6.0 µm; the table target is used.
+const TOX2_UM: f64 = 4.0;
+
+/// A film that covers the whole die, not a drawn mask.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DieFilm {
+    pub name: &'static str,
+    pub z0: f64,
+    pub z1: f64,
+    pub rgb: [u8; 3],
+}
 fn gox() -> f64 {
     0.005
 }
@@ -683,9 +700,10 @@ impl Tech {
                     }
                     prev_film = Some(l.id.clone());
                 }
-                // ATD/TRN etch depth is into the chip. Other trenches, when a thickness
-                // is set, occupy the top of the film and are not subtracted from it.
-                Kind::Trench if matches!(l.id.as_str(), "trn" | "atd") => out.push(push(film - t, film)),
+                // The ATD etch is 150 µm deep (§2.6). Drawing that body makes the
+                // waveguide cross-section look bottomless, so the film stack is shown
+                // instead and this layer stays unextruded.
+                Kind::Trench if matches!(l.id.as_str(), "trn" | "atd") => out.push(push(0.0, 0.0)),
                 Kind::Trench => {
                     let top = if film > 0.0 { film } else { t };
                     let z0 = (top - t).max(0.0);
@@ -709,6 +727,28 @@ impl Tech {
             }
         }
         out
+    }
+
+    /// Die-wide films around an X1 waveguide. These are not mask layers.
+    ///
+    /// Bottom to top, z = 0 at the bottom of X1:
+    /// * buried oxide 4.0 µm, Figures 1–3
+    /// * the X1 core itself, from the layer thickness
+    /// * top oxide 1, 650 nm, page 10 table
+    /// * top oxide 2, 4000 nm, page 10 table (the figures label this 6.0 µm)
+    pub fn die_films(&self) -> Vec<DieFilm> {
+        if !self.photonics {
+            return vec![];
+        }
+        let h = self.layers.iter().find(|l| matches!(l.id.as_str(), "x1" | "x1p") && l.thickness > 0.0).map(|l| l.thickness);
+        let Some(core) = h else { return vec![] };
+        let tox1 = core + TOX1_UM;
+        let tox2 = tox1 + TOX2_UM;
+        vec![
+            DieFilm { name: "Buried oxide (BOX)", z0: -BOX_UM, z1: 0.0, rgb: [90, 48, 120] },
+            DieFilm { name: "Top oxide 1 (TOX1)", z0: core, z1: tox1, rgb: [150, 110, 190] },
+            DieFilm { name: "Top oxide 2 (TOX2)", z0: tox1, z1: tox2, rgb: [186, 156, 214] },
+        ]
     }
 
     /// Opacity of a layer in 3D.
@@ -1072,9 +1112,9 @@ fn cited_um(token: &str, _kind: Kind, _source: &str) -> f64 {
         "x3" | "x3p" => 0.35,
         "lna" | "lnap" => 0.3,
         "lnam1" | "lnam1p" => 1.0,
-        "tox1" => 0.65,
-        "tox2" => 4.0,
-        "box" => 4.0,
+        "tox1" => TOX1_UM,
+        "tox2" => TOX2_UM,
+        "box" => BOX_UM,
         "trn" | "atd" => 150.0,
         // Figure 7 labels. P1P/P1R/VIA are the AN800 names of P1W/P1WR/P1WVIA; see the layer table on pp. 27–28.
         "p1" | "p1p" | "p1w" | "p1wp" => 0.445,
@@ -1167,11 +1207,11 @@ fn photonic_stack(rows: &[&MapEntry], source: &str) -> Result<(Tech, Vec<String>
         description: "Photonics stack from layer names. Thicknesses are from LIGENTEC's LNA1.5 Design Manual v1.1.2: \
 X1 800 nm, X3 350 nm, LNA 300 nm, LNA-M1 1000 nm, TOX1 650 nm, TOX2 4000 nm (the figures label TOX2 6.0 um), \
 BOX 4.0 um, P1W 0.445 um, P1WR 1.0 um, P1WVIA 0.9 um, LNA-VIA 2.0 um, ATD/TRN etch 150 um. \
-A thickness of 0 is not stated there and is not extruded."
+A thickness of 0 is not stated there and is not extruded. The cross-section is the finite film stack, not the CMOS wafer."
             .into(),
         gate_oxide: gox(),
         mim_dielectric: mimox(),
-        substrate: 1.0,
+        substrate: 0.0,
         bare_active: None,
         translucent: false,
         photonics: true,
@@ -1566,7 +1606,11 @@ mod tests {
         assert!(near(span("x3p"), (1.0, 1.35)), "{:?}", span("x3p"));
         assert!(near(span("lnap"), (1.45, 1.75)), "{:?}", span("lnap"));
         assert!(near(span("lnam1p"), (1.75, 2.75)), "{:?}", span("lnam1p"));
-        assert!(near(span("trn"), (1.75 - 150.0, 1.75)), "{:?}", span("trn"));
+        assert!(near(span("trn"), (0.0, 0.0)), "the 150 um singulation etch is not the cross-section");
+        let films = t.die_films();
+        assert!(near((films[0].z0, films[0].z1), (-4.0, 0.0)), "{:?}", films[0]);
+        assert!(near((films[1].z0, films[1].z1), (0.8, 1.45)), "{:?}", films[1]);
+        assert!(near((films[2].z0, films[2].z1), (1.45, 5.45)), "{:?}", films[2]);
         // X1 top is 0.8; Fig. 7 puts P1W 1.75 µm above X1.
         assert!(near(span("p1p"), (2.55, 2.995)), "{:?}", span("p1p"));
         assert!(near(span("lc1"), (0.0, 0.0)), "{:?}", span("lc1"));

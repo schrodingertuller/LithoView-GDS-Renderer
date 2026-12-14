@@ -309,7 +309,18 @@ fn build(sc: &Scene, o: &ModelOpts) -> Result<Model> {
             meshes.push(t);
         }
     }
-    if o.substrate {
+    let films = sc.tech.die_films();
+    if o.substrate && !films.is_empty() {
+        let r = to_model.rect(&region);
+        let ring = [[r.x0 as i32, r.y0 as i32], [r.x1 as i32, r.y0 as i32], [r.x1 as i32, r.y1 as i32], [r.x0 as i32, r.y1 as i32]];
+        let flat = [[0.0; 2]; 4];
+        for film in films {
+            let mut t = Tris::default();
+            prism(&mut t, &ring, &ring, &[0, 1, 2, 0, 2, 3], &flat, dbu, film.z0 * o.z_scale, film.z0 * o.z_scale, film.z1 * o.z_scale, 0.0, 0.0);
+            objects.push(Object { layer: SUBSTRATE, mesh: meshes.len(), xf: None });
+            meshes.push(t);
+        }
+    } else if o.substrate {
         let r = to_model.rect(&region);
         let (lo, _) = sc.z_range(o.mask);
         let ring = [[r.x0 as i32, r.y0 as i32], [r.x1 as i32, r.y0 as i32], [r.x1 as i32, r.y1 as i32], [r.x0 as i32, r.y1 as i32]];
