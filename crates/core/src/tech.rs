@@ -686,6 +686,16 @@ impl Tech {
             }
             match l.kind {
                 Kind::Cladding if lower_oxide(&l.id) => out.push(push(-t, 0.0)),
+                Kind::Cladding if l.id == "tox1" => {
+                    let z0 = x1_top.unwrap_or(film);
+                    out.push(push(z0, z0 + t));
+                    cover = cover.max(z0 + t);
+                }
+                Kind::Cladding if l.id == "tox2" => {
+                    let z0 = cover.max(x1_top.unwrap_or(film));
+                    out.push(push(z0, z0 + t));
+                    cover = cover.max(z0 + t);
+                }
                 Kind::Cladding => {
                     out.push(push(0.0, t));
                     cover = cover.max(t);
@@ -713,7 +723,8 @@ impl Tech {
                     // Figure 7: the P1W film sits 1.75 µm above X1. Later metals stack on that film.
                     let z0 = match p1_above_x1(&l.id) {
                         Some(gap) => x1_top.unwrap_or(film) + gap,
-                        None => metal.unwrap_or(cover.max(film)),
+                        // Other metals sit on the film, inside the top oxide, not on top of it.
+                        None => metal.unwrap_or(film),
                     };
                     out.push(push(z0, z0 + t));
                     metal = Some(z0 + t);
@@ -1196,6 +1207,35 @@ fn photonic_stack(rows: &[&MapEntry], source: &str) -> Result<(Tech, Vec<String>
             },
         });
     }
+    // The X1 cross-section always has these films (LNA1.5 manual, pp. 9–11 and 14).
+    // They are not mask layers, so they are added when the map has an X1 core.
+    if placed.iter().any(|r| matches!(r.layer.id.as_str(), "x1" | "x1p")) {
+        for (id, name, thick, dt, rank, color) in [
+            ("box", "Buried oxide (BOX)", BOX_UM, 1u16, 0u8, "#5a3078"),
+            ("tox1", "Top oxide 1 (TOX1)", TOX1_UM, 2, 3, "#966ebe"),
+            ("tox2", "Top oxide 2 (TOX2)", TOX2_UM, 3, 3, "#ba9cd6"),
+        ] {
+            if placed.iter().any(|r| r.layer.id == id) {
+                continue;
+            }
+            placed.push(Row {
+                rank,
+                layer: Layer {
+                    id: id.into(),
+                    name: name.into(),
+                    kind: Kind::Cladding,
+                    thickness: thick,
+                    color: color.into(),
+                    gds: vec![format!("65001/{dt}")],
+                    visible: true,
+                    opacity: 1.0,
+                    glass: Some(Kind::Cladding.glass()),
+                    sidewall_deg: 0.0,
+                    etch_depth_um: None,
+                },
+            });
+        }
+    }
     // Pads close the metal band. Heaters and vias keep the order they have in the map,
     // so a via that is drawn between two metals stays between them.
     placed.sort_by(|a, b| {
@@ -1634,6 +1674,38 @@ mod tests {
         assert_eq!(t.layers[t.lookup((2, 0)).unwrap()].kind, Kind::Core);
         assert!((t.layers[t.lookup((2, 0)).unwrap()].thickness - 0.8).abs() < 1e-12);
         assert!(t.layers.iter().all(|l| !l.kind.derived()));
+    }
+
+    /// LC1 removes top oxide. BOX, TOX1 and TOX2 are real layers the panel can hide.
+    #[test]
+    fn lc1_opens_the_top_oxide() {
+        let map = parse_layermap("X1P 2 0\nLC1 50 0\n");
+        let mut cell = crate::gds::Cell { name: "TOP".into(), ..Default::default() };
+        cell.add_rect((2, 0), 0, 0, 1000, 1000);
+        cell.add_rect((50, 0), 200, 200, 400, 400);
+        let lib = Library::from_cells("L", vec![cell]).unwrap();
+        let (t, _) = Tech::from_map(&map, Some(&lib)).unwrap();
+        assert!(t.index("box").is_some() && t.index("tox1").is_some() && t.index("tox2").is_some());
+        assert!((t.layers[t.index("tox1").unwrap()].thickness - 0.65).abs() < 1e-12);
+        assert!((t.layers[t.index("tox2").unwrap()].thickness - 4.0).abs() < 1e-12);
+        assert_eq!(t.layers[t.index("lc1").unwrap()].thickness, 0.0);
+        let sc = crate::scene::Scene::build(&lib, t, 0);
+        let area = |id: &str| {
+            let key = parse_key(sc.tech.layers[sc.tech.index(id).unwrap()].gds[0].as_str()).unwrap();
+            let set = sc.lib.cells[sc.top].sets.iter().find(|s| s.key == key).unwrap();
+            (0..set.len()).map(|i| crate::geom::signed_area2(set.poly(i)).abs() * 0.5).sum::<f64>()
+        };
+        let full = 1000.0 * 1000.0;
+        let hole = 200.0 * 200.0;
+        assert!((area("box") - full).abs() < 1.0, "buried oxide is not opened by LC1");
+        assert!((area("tox1") - (full - hole)).abs() < 1.0, "LC1 removes TOX1, got {}", area("tox1"));
+        assert!((area("tox2") - (full - hole)).abs() < 1.0, "LC1 removes TOX2");
+        let solid = sc.solids.iter().position(|s| sc.tech.layers[s.layer].id == "tox2" && s.z1 > s.z0).unwrap();
+        assert_ne!(sc.top_cell().mask & (1u64 << solid), 0, "the oxide is in the layer list");
+        let mut hidden = sc;
+        let layer = hidden.tech.index("tox2").unwrap();
+        hidden.tech.layers[layer].visible = false;
+        assert_eq!(hidden.visible_mask(false) & (1u64 << solid), 0);
     }
 
     /// Names the design manual does not dimension are kept, and not extruded.

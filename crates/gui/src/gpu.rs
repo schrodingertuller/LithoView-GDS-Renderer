@@ -580,24 +580,16 @@ impl Gpu {
                     t1 = -1.0;
                 }
             }
-            if t1 > t0 {
-                let films = sc.tech.die_films();
-                if !films.is_empty() {
-                    for film in films {
-                        quad([at(t0, film.z0 * zs), at(t1, film.z0 * zs), at(t1, film.z1 * zs), at(t0, film.z1 * zs)], film.rgb, 255, n);
-                        back += 6;
-                    }
-                } else {
-                    if f.substrate {
-                        let c = SILICON.map(|v| (v as f32 * 0.6) as u8);
-                        quad([at(t0, lo), at(t1, lo), at(t1, sti), at(t0, sti)], c, 255, n);
-                        fade = Some(([at(t0, deep), at(t1, deep), at(t1, lo), at(t0, lo)], c, n));
-                        back += 6;
-                    }
-                    if f.look.trench {
-                        quad([at(t0, sti), at(t1, sti), at(t1, 0.0), at(t0, 0.0)], STI, 255, n);
-                        back += 6;
-                    }
+            if t1 > t0 && !sc.tech.photonics {
+                if f.substrate {
+                    let c = SILICON.map(|v| (v as f32 * 0.6) as u8);
+                    quad([at(t0, lo), at(t1, lo), at(t1, sti), at(t0, sti)], c, 255, n);
+                    fade = Some(([at(t0, deep), at(t1, deep), at(t1, lo), at(t0, lo)], c, n));
+                    back += 6;
+                }
+                if f.look.trench {
+                    quad([at(t0, sti), at(t1, sti), at(t1, 0.0), at(t0, 0.0)], STI, 255, n);
+                    back += 6;
                 }
             }
             for b in &s.slabs {
@@ -632,14 +624,7 @@ impl Gpu {
         };
         let trench = (f.trench * 254.0) as u8;
         let mut tops = vec![];
-        let films = sc.tech.die_films();
-        if !films.is_empty() {
-            for film in &films {
-                let (z0, z1) = (film.z0 * zs, film.z1 * zs);
-                wall(z0, z1, film.rgb, 210, 210);
-                tops.push((z1, film.rgb, 210));
-            }
-        } else if f.substrate {
+        if f.substrate && !sc.tech.photonics {
             // The p-well covers the silicon and has the same sides, so leave those out:
             // coinciding surfaces flicker.
             let well = sc.solids.iter().enumerate().find(|(i, s)| mask >> i & 1 == 1 && s.part == Part::Body && sc.tech.layers[s.layer].id == "pwell");
@@ -650,7 +635,7 @@ impl Gpu {
                 tops.push((sti - 0.01 - f.camera.distance * 1e-4, SILICON, 105));
             }
         }
-        if films.is_empty() && f.look.trench {
+        if !sc.tech.photonics && f.look.trench {
             wall(sti, 0.0, STI, trench, trench);
             // Just below the surface, or it would cover source and drain.
             tops.push((-0.004 - f.camera.distance * 1e-4, STI, trench));

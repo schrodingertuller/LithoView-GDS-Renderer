@@ -330,11 +330,10 @@ pub fn render(sc: &Scene, o: &Opts3d) -> Image {
         // Silicon below, then the isolation that fills the trenches.
         // A photonics chip stops at the buried oxide. The CMOS wafer fades with no bottom.
         let trench = if o.translucent { 0.35 } else { 0.9 };
-        let films: Vec<(f64, f64, [u8; 3], f32)> = sc.tech.die_films().into_iter().map(|f| (f.z0, f.z1, f.rgb, 0.55)).collect();
-        let slabs: Vec<(f64, f64, [u8; 3], f32)> = if films.is_empty() {
-            vec![(zr.0, -sc.tech.sti(), SILICON, 0.42), (-sc.tech.sti(), 0.0, STI, trench)]
+        let slabs: Vec<(f64, f64, [u8; 3], f32)> = if sc.tech.photonics {
+            Vec::new()
         } else {
-            films
+            vec![(zr.0, -sc.tech.sti(), SILICON, 0.42), (-sc.tech.sti(), 0.0, STI, trench)]
         };
         for (z0, z1, rgb, alpha) in slabs {
             if z1 <= z0 + 1e-9 {
