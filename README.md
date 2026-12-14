@@ -112,16 +112,19 @@ Built in: `sky130`, `gf180mcu`, `ihp-sg13g2` and `generic`. The right one is cho
 
 For other processes, use one of these:
 
-- `--layermap file`. Names are translated to generic layers and a stack with typical thicknesses is built from them. Accepted formats:
+- `--layermap file`. Names are translated to generic layers and a stack with typical thicknesses is built from them. A map whose names are not wells, active, poly, contacts or metals is a photonics stack: transistor extraction is skipped, and core, cladding, heater metal and trenches are stacked from the names. Accepted formats:
   - Cadence Virtuoso stream map: `layer purpose stream datatype`, for example `METAL1 drawing 31 0`
   - Virtuoso technology file with a `streamLayers( ... )` section
   - Innovus stream-out map
   - KLayout `.lyp`
   - Plain text: `name layer datatype`
+
+Photonics thicknesses are published numbers only. AN800, AN350 and AN150 silicon-nitride cores are 800 nm, 350 nm and 150 nm when the layer-map file name says so ([LIGENTEC](https://www.ligentec.com/faq/an800-vs-an350/), [platform modules](https://www.ligentec.com/faq/faq-which-chip-types/)). Generic names use the [gdsfactory LayerStack](https://gdsfactory.github.io/gdsfactory7/notebooks/03_layer_stack.html): 220 nm silicon core, 350 nm silicon nitride, 3 µm oxide cladding, a 750 nm TiN heater whose bottom is at 1.1 µm, and a 130 nm waveguide etch. A layer with no published thickness is listed and not extruded until you set it. X1/X2, P1 and RIB/LoCA follow LIGENTEC's public module names; pins and blockages stay in the top view.
+
 - `--map 68/20=M1` for single layers.
 - `lithoview tech sky130 > my.json`, edit, then `--tech my.json`. This is the way to enter real thicknesses.
 
-Layers without a place in the stack are drawn in the top view only.
+Layers without a place in the stack, including photonics pins and blockages, are drawn in the top view only.
 
 ### Colours
 
@@ -152,7 +155,7 @@ Measured on an i7-14700KF and RTX 4070 Ti SUPER. Top and 3D are software renders
 - GDSII only (`.gds`, `.gds.gz`). Convert OASIS with KLayout first.
 - Shapes are the drawn mask shapes, extruded with flat tops. A layer may set a sidewall angle in degrees from vertical (0 is vertical; a positive angle insets the top, and the drawn polygon is the bottom face) and an etch depth for a partial etch, which leaves a vertical foot under the sloped step. Spacers, LDD, silicide, lens effects and other topography are not modelled.
 - In 3D, a contact or via is matched to poly or a MiM plate only within its own cell. Otherwise it runs down to the default surface, through the poly. Sections resolve this across cells.
-- A layer map carries no thicknesses, so heights of other processes are typical values until you set them.
+- A layer map carries no thicknesses. CMOS heights of other processes are typical values until you set them. In a photonics stack, a layer without a published thickness is not extruded until you set it.
 - Bipolar, high-voltage and other special devices are shown with the MOS rules above.
 - The HTML viewer holds the whole selected cell; choose a smaller cell with `--cell` to export less.
 

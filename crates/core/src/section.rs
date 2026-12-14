@@ -431,7 +431,9 @@ pub fn layout(sc: &Scene, s: &Section, o: &SectionOpts) -> (Vec<Prim>, f64) {
     let sti = -sc.tech.sti();
     push_rect(0.0, s.length, lo, sti, silicon, 1.0, "silicon substrate".into());
     push_rect(0.0, s.length, sti, hi, oxide, 1.0, "dielectric".into());
-    push_rect(0.0, s.length, sti, 0.0, STI, 1.0, "trench isolation (STI)".into());
+    if sc.tech.sti() > 0.0 {
+        push_rect(0.0, s.length, sti, 0.0, STI, 1.0, "trench isolation (STI)".into());
+    }
     for b in &s.slabs {
         let l = &sc.tech.layers[sc.solids[b.solid].layer];
         let t = format!("{}: {:.3} to {:.3} um (top {:.3} to {:.3}), z {:.3} to {:.3} um", l.name, b.t0, b.t1, b.t0_top, b.t1_top, b.z0, b.z1);
@@ -577,6 +579,7 @@ mod tests {
             substrate: 1.0,
             bare_active: None,
             translucent: false,
+            photonics: false,
             layers,
         };
         tech.complete();
@@ -707,6 +710,7 @@ mod tests {
             substrate: 1.0,
             bare_active: None,
             translucent: false,
+            photonics: false,
             layers: vec![layer("met1", 0.2, "1/0", 80.0, None)],
         };
         tech.complete();

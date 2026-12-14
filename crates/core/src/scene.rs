@@ -110,7 +110,8 @@ impl Scene {
     /// Derives the device regions below `top` and prepares the result for rendering.
     /// `lib` is the file as drawn; the scene holds its own version of the hierarchy.
     pub fn build(lib: &Library, tech: Tech, top: usize) -> Scene {
-        let (lib, notes) = derive(lib, &tech, top);
+        // Photonics maps have no transistor masks. Leave the drawn hierarchy alone.
+        let (lib, notes) = if tech.photonics { (lib.clone(), Vec::new()) } else { derive(lib, &tech, top) };
         let top = lib.tops[0];
         let lib = Arc::new(lib);
         let has = |id: &str| lib.layer_counts().keys().any(|k| tech.lookup(*k).is_some_and(|l| tech.layers[l].id == id));

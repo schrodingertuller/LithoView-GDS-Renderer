@@ -805,12 +805,22 @@ impl App {
                 if !present[i] {
                     continue;
                 }
-                let s = match l.kind {
-                    Kind::Poly | Kind::GateOxide => "Gates",
-                    Kind::Diffusion | Kind::Channel => "Device regions",
-                    Kind::Well | Kind::DeepWell => "Wells",
-                    Kind::Active | Kind::Implant => "Masks (top view only)",
-                    _ => "Interconnect",
+                let s = if d.s.scene.tech.photonics {
+                    match l.kind {
+                        Kind::Core => "Core",
+                        Kind::Cladding => "Cladding",
+                        Kind::Trench => "Trenches",
+                        Kind::Heater | Kind::Via | Kind::Pad => "Heater metal",
+                        _ => "Other",
+                    }
+                } else {
+                    match l.kind {
+                        Kind::Poly | Kind::GateOxide => "Gates",
+                        Kind::Diffusion | Kind::Channel => "Device regions",
+                        Kind::Well | Kind::DeepWell => "Wells",
+                        Kind::Active | Kind::Implant => "Masks (top view only)",
+                        _ => "Interconnect",
+                    }
                 };
                 if s != section {
                     section = s;
@@ -855,6 +865,10 @@ impl App {
                                 Kind::Diffusion => "Junction depth, shared by all doped regions",
                                 Kind::Channel => "Depth of the inversion layer, shared by all channels",
                                 Kind::Well | Kind::DeepWell => "Depth below the silicon surface",
+                                Kind::Core => "Waveguide thickness. A published default is filled in; 0 means none was found.",
+                                Kind::Cladding => "Cladding thickness. 0 means no published number was found.",
+                                Kind::Heater | Kind::Pad => "Heater-metal thickness. 0 means no published number was found.",
+                                Kind::Trench => "Depth of the etch opening. The drawn polygon is the opening.",
                                 _ => "Thickness. Heights of all layers above follow automatically.",
                             };
                             if ui.add_sized([74.0, 18.0], dv).on_hover_text(tip).changed() {

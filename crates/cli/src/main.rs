@@ -33,7 +33,8 @@ struct Source {
     /// Process stack: sky130, gf180mcu, ihp-sg13g2, generic, or a JSON file (default: detect)
     #[arg(short, long)]
     tech: Option<String>,
-    /// Layer map: Cadence Virtuoso (`layer purpose stream datatype`), Innovus, KLayout .lyp or plain text
+    /// Layer map: Cadence Virtuoso (`layer purpose stream datatype`), Innovus, KLayout .lyp or plain text.
+    /// Names that are not wells, active, poly, contacts or metals are a photonics stack.
     #[arg(long)]
     layermap: Option<PathBuf>,
     /// Assign a GDS layer, e.g. --map 68/20=M1 (repeatable)

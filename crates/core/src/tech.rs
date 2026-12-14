@@ -6,7 +6,11 @@
 //! wells or metal 2 under metal 1.
 //!
 //! Active and implant layers are masks without a body. The silicon consists of the
-//! regions in [`crate::devices`], which [`Tech::complete`] adds to every stack.
+//! regions in [`crate::devices`], which [`Tech::complete`] adds to every CMOS stack.
+//!
+//! A photonics stack (`Tech::photonics`) does not extract transistors. It places
+//! core, cladding, heater metal and trench layers from their names. A thickness of
+//! 0 means no published number was found for that layer, so it is not extruded.
 
 use crate::devices::{Code, DERIVED};
 use crate::gds::{LayerKey, Library};
@@ -40,6 +44,14 @@ pub enum Kind {
     Pad,
     /// Known or unknown layer without a place in the stack; drawn in 2D only.
     Marker,
+    /// Photonic waveguide film. Used only when [`Tech::photonics`] is set.
+    Core,
+    /// Oxide around a waveguide. Used only in a photonics stack.
+    Cladding,
+    /// Etch opening. The drawn polygon is the opening, not a boolean subtract.
+    Trench,
+    /// Heater metal above the film. Used only in a photonics stack.
+    Heater,
 }
 
 impl Kind {
@@ -59,10 +71,13 @@ impl Kind {
     /// Default opacity in the translucent mode: wires are faint, devices stay solid.
     pub fn glass(self) -> f32 {
         match self {
-            Kind::Metal | Kind::Mim | Kind::Pad => 0.25,
+            Kind::Metal | Kind::Mim | Kind::Pad | Kind::Heater => 0.35,
             Kind::Via => 0.4,
             Kind::Contact => 0.5,
             Kind::Poly => 0.65,
+            Kind::Cladding => 0.18,
+            Kind::Trench => 0.3,
+            Kind::Core => 0.9,
             _ => 1.0,
         }
     }
@@ -131,7 +146,14 @@ pub struct Tech {
     /// Translucent mode: layers are drawn with their `glass` opacity.
     #[serde(default)]
     pub translucent: bool,
+    /// Skip transistor extraction and stack core, cladding, heater metal and trenches.
+    /// CMOS stacks leave this false, so device extraction stays the default.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub photonics: bool,
     pub layers: Vec<Layer>,
+}
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 fn gox() -> f64 {
     0.005
@@ -250,6 +272,7 @@ impl Tech {
             gate_oxide: gox(),
             mim_dielectric: mimox(),
             substrate: 1.0,
+            photonics: false,
             layers,
         };
         t.complete();
@@ -264,7 +287,7 @@ impl Tech {
         }
     }
     fn complete_layers(&mut self) {
-        if self.layers.iter().all(|l| l.kind != Kind::Active) {
+        if self.photonics || self.layers.iter().all(|l| l.kind != Kind::Active) {
             return;
         }
         if self.index("pwell").is_none() {
@@ -321,15 +344,33 @@ impl Tech {
     /// Returns the stack and the names that could not be interpreted.
     /// With a library, only layers it uses count, so a map that lists every metal option
     /// of a process yields the stack of this particular layout.
+    ///
+    /// A map whose used names are not wells, active, poly, contacts or metals is a
+    /// photonics stack. Pass the layer-map path to [`from_map_with`](Tech::from_map_with)
+    /// when a published platform thickness, such as AN800, depends on the file name.
     pub fn from_map(map: &[MapEntry], lib: Option<&Library>) -> Result<(Tech, Vec<String>)> {
+        Self::from_map_with(map, lib, None)
+    }
+
+    /// [`from_map`](Tech::from_map) with the layer-map path, so a file named for a
+    /// published platform can take that platform's core thickness.
+    pub fn from_map_with(map: &[MapEntry], lib: Option<&Library>, source: Option<&str>) -> Result<(Tech, Vec<String>)> {
         let used = lib.map(|l| l.layer_counts());
+        let rows: Vec<&MapEntry> = map.iter().filter(|e| used.as_ref().is_none_or(|u| u.contains_key(&e.key))).collect();
         let mut found: Vec<(String, LayerKey)> = Vec::new();
         let mut unknown = Vec::new();
-        for e in map.iter().filter(|e| used.as_ref().is_none_or(|u| u.contains_key(&e.key))) {
+        for e in &rows {
             match e.target() {
                 Some(id) => found.push((id, e.key)),
                 None => unknown.push(e.label()),
             }
+        }
+        if rows.is_empty() {
+            bail!("none of the layer-map names are used in this layout");
+        }
+        let cmos = ["poly", "active", "met1", "nwell", "contact"];
+        if !found.iter().any(|(id, _)| cmos.contains(&id.as_str())) {
+            return photonic_stack(&rows, source.unwrap_or(""));
         }
         // "TopMetalN" sits above the highest ordinary metal.
         // Skipped metal numbers would leave gaps in the stack, so thick metals follow directly.
@@ -353,9 +394,6 @@ impl Tech {
         }
         let has = |id: &str| found.iter().any(|(i, _)| i == id);
         let top = found.iter().filter_map(|(i, _)| num(i, "met").or(num(i, "via").map(|v| v + 1)).or(num(i, "mim").map(|v| v + 1))).max().unwrap_or(1);
-        if !["poly", "active", "met1", "nwell", "contact"].iter().any(|i| has(i)) {
-            bail!("none of the {} names in the layer map that this layout uses look like wells, active, poly, contacts or metals", found.len() + unknown.len());
-        }
         let mut t = Tech::generic(top, has("li") || has("mcon"), has("dnwell"));
         for (id, key) in &found {
             let s = format!("{}/{}", key.0, key.1);
@@ -451,6 +489,8 @@ impl Tech {
         let mut ids = BTreeSet::new();
         let mut prev: Option<&Layer> = None;
         let mut metal_seen = false;
+        // Photonics bands: buried oxide, core, trench, upper cladding, then metal.
+        let mut band = 0u8;
         for l in &self.layers {
             if !ids.insert(&l.id) {
                 bail!("layer {} is listed twice", l.id);
@@ -470,6 +510,33 @@ impl Tech {
                 }
             }
             if l.kind == Kind::Marker {
+                continue;
+            }
+            if self.photonics {
+                if !(l.thickness.is_finite() && (0.0..=1000.0).contains(&l.thickness)) {
+                    bail!("layer {} thickness must be between 0 and 1000 um, got {}", l.id, l.thickness);
+                }
+                let next = match l.kind {
+                    Kind::Cladding if lower_oxide(&l.id) && band == 0 => 0,
+                    Kind::Cladding if !lower_oxide(&l.id) && band <= 3 => 3,
+                    Kind::Core if band <= 1 => 1,
+                    Kind::Trench if band <= 2 => 2,
+                    Kind::Heater => 4,
+                    Kind::Via if band == 4 && prev.is_some_and(|p| matches!(p.kind, Kind::Heater | Kind::Via)) => 4,
+                    Kind::Pad if band == 4 && prev.is_some_and(|p| matches!(p.kind, Kind::Heater | Kind::Via | Kind::Pad)) => 4,
+                    _ => 255,
+                };
+                if next == 255 {
+                    bail!(
+                        "stack {}: {} ({:?}) cannot follow {}. Order: buried oxide, core, trench, upper cladding, then heater metal, vias and pads",
+                        self.name,
+                        l.id,
+                        l.kind,
+                        prev.map_or("nothing".into(), |p| format!("{} ({:?})", p.id, p.kind))
+                    );
+                }
+                band = next;
+                prev = Some(l);
                 continue;
             }
             if !(l.thickness > 0.0 && l.thickness.is_finite()) {
@@ -505,15 +572,20 @@ impl Tech {
     }
 
     /// Depth of the trench isolation around active silicon.
+    /// A photonics stack has no STI trench; the waveguide etch is its own layer.
     pub fn sti(&self) -> f64 {
-        self.thick(Kind::Active).unwrap_or(0.3)
+        if self.photonics { 0.0 } else { self.thick(Kind::Active).unwrap_or(0.3) }
     }
     fn thick(&self, k: Kind) -> Option<f64> {
         self.layers.iter().filter(|l| l.kind == k).map(|l| l.thickness).reduce(f64::max)
     }
 
-    /// Derives every body's z range from the process order. z = 0 is the silicon surface.
+    /// Derives every body's z range from the process order. z = 0 is the silicon surface
+    /// for a CMOS stack, and the bottom of the waveguide core for a photonics stack.
     pub fn solids(&self) -> Vec<Solid> {
+        if self.photonics {
+            return self.photonic_solids();
+        }
         let sti = self.sti();
         let junction = self.thick(Kind::Diffusion).unwrap_or(0.1).min(sti * 0.9);
         let channel = self.thick(Kind::Channel).unwrap_or(0.02).min(junction * 0.9);
@@ -572,7 +644,54 @@ impl Tech {
                     z = top;
                 }
                 Kind::Pad => push(z, z + t, None),
-                Kind::Active | Kind::Implant | Kind::Marker => push(0.0, 0.0, None),
+                Kind::Active | Kind::Implant | Kind::Marker | Kind::Core | Kind::Cladding | Kind::Trench | Kind::Heater => push(0.0, 0.0, None),
+            }
+        }
+        out
+    }
+
+    /// Photonics heights. z = 0 is the bottom of the core. A layer whose thickness is 0
+    /// has no published number and is not extruded. Trenches are the drawn opening,
+    /// placed in the top of the core; they are not subtracted from it.
+    fn photonic_solids(&self) -> Vec<Solid> {
+        let mut out = Vec::new();
+        let mut film = 0.0f64;
+        let mut cover = 0.0f64;
+        let mut metal: Option<f64> = None;
+        for (i, l) in self.layers.iter().enumerate() {
+            let t = l.thickness;
+            let push = |z0: f64, z1: f64| body(l, i, z0, z1, None, Part::Body);
+            if t <= 0.0 || l.kind == Kind::Marker {
+                out.push(push(0.0, 0.0));
+                continue;
+            }
+            match l.kind {
+                Kind::Cladding if lower_oxide(&l.id) => out.push(push(-t, 0.0)),
+                Kind::Cladding => {
+                    out.push(push(0.0, t));
+                    cover = cover.max(t);
+                }
+                Kind::Core => {
+                    out.push(push(film, film + t));
+                    film += t;
+                    cover = cover.max(film);
+                }
+                Kind::Trench => {
+                    let top = if film > 0.0 { film } else { t };
+                    let z0 = (top - t).max(0.0);
+                    out.push(push(z0, top.max(z0 + t)));
+                }
+                Kind::Heater => {
+                    let z0 = metal.unwrap_or_else(|| heater_zmin(&l.id).filter(|z| *z + 1e-9 >= film).unwrap_or(cover.max(film)));
+                    out.push(push(z0, z0 + t));
+                    metal = Some(z0 + t);
+                }
+                Kind::Via | Kind::Pad => {
+                    let z0 = metal.unwrap_or(cover.max(film));
+                    out.push(push(z0, z0 + t));
+                    metal = Some(z0 + t);
+                }
+                _ => out.push(push(0.0, 0.0)),
             }
         }
         out
@@ -836,6 +955,207 @@ fn body(layer: &Layer, i: usize, z0: f64, z1: f64, lands_on: Option<usize>, part
     }
 }
 
+/// Buried oxide sits under the core. Every other cladding name is the upper oxide.
+fn lower_oxide(id: &str) -> bool {
+    matches!(id, "box" | "buried" | "boxoxide")
+}
+
+/// Bottom of a generic TiN heater, in micrometres.
+/// gdsfactory LayerStack `zmin_heater = 1.1`,
+/// <https://gdsfactory.github.io/gdsfactory7/notebooks/03_layer_stack.html>.
+fn heater_zmin(id: &str) -> Option<f64> {
+    matches!(id, "heater" | "mh" | "tin" | "mheater").then_some(1.1)
+}
+
+/// First alphanumeric token of a layer name, joining a second word when it is a role
+/// (`deep etch` -> `deepetch`). A trailing `(layer/datatype)` is ignored.
+fn layer_token(name: &str) -> String {
+    let lower = name.trim().to_lowercase();
+    let head = lower.split(" - ").next().unwrap_or("").split('(').next().unwrap_or("").trim();
+    let parts: Vec<&str> = head.split(|c: char| !c.is_ascii_alphanumeric()).filter(|s| !s.is_empty()).collect();
+    match parts.as_slice() {
+        [a, b] if matches!(*b, "trench" | "etch" | "clad" | "cladding" | "core" | "heater" | "oxide") => format!("{a}{b}"),
+        [a, ..] => (*a).to_string(),
+        [] => String::new(),
+    }
+}
+
+/// Pins, labels and blockages are not grown material.
+fn non_material(token: &str) -> bool {
+    const SKIP: &[&str] = &["cellname", "cellsize", "text", "label", "floorplan", "devrec", "pin", "fpin", "all", "fieldview", "excpt", "gcmet"];
+    if SKIP.contains(&token) || token.ends_with("pin") {
+        return true;
+    }
+    // "X1B" / "P1RB": the same drawing with a blockage suffix. "rib" is not a blockage.
+    if let Some(stem) = token.strip_suffix('b') {
+        if !stem.is_empty() && stem != "ri" && photonic_kind(stem).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Role of a photonics layer name, or `None` when it is not one.
+///
+/// Generic words are the gdsfactory layer-stack names. LIGENTEC module codes are the
+/// ones published on <https://www.ligentec.com/technology/> and
+/// <https://www.ligentec.com/faq/faq-which-chip-types/>: X2 is the second nitride
+/// level, P1 is the heater, RIB is the partial waveguide etch, and LoCA is the local
+/// cladding opening (`LC1` in the layer-properties file). X1 is the first nitride
+/// level in that naming. The public nazca client docstrings also call X1 and X2
+/// waveguides and describe a VIA between P1P and P1R
+/// (<https://github.com/nickersonm/nazca-design/blob/3e9917a4061feb09a47ec98d3fe20098797f2137/retrieve_apis/api/pdk_ligentec.py>).
+fn photonic_kind(token: &str) -> Option<Kind> {
+    Some(match token {
+        "core" | "wg" | "waveguide" | "strip" | "sin" | "nitride" | "wgn" | "x1" | "x1p" | "x2" | "x2p" => Kind::Core,
+        "box" | "buried" | "boxoxide" | "clad" | "cladding" | "wgclad" | "wgnclad" => Kind::Cladding,
+        "heater" | "mh" | "tin" | "mheater" | "p1" | "p1p" | "p1r" => Kind::Heater,
+        "trench" | "deeptrench" | "deepetch" | "trn" | "rib" | "ribc" | "riba" | "loca" | "lc1" => Kind::Trench,
+        "via" | "via1" => Kind::Via,
+        "p1pad" | "padopen" => Kind::Pad,
+        _ => return None,
+    })
+}
+
+/// Stack position. Heater, via and pad share a band so their map order is kept:
+/// a via stays between the two metals it joins.
+fn photonic_rank(kind: Kind, token: &str) -> u8 {
+    match kind {
+        Kind::Cladding if lower_oxide(token) => 0,
+        Kind::Core => 1,
+        Kind::Trench => 2,
+        Kind::Cladding => 3,
+        Kind::Heater | Kind::Via | Kind::Pad => 4,
+        _ => 9,
+    }
+}
+
+/// Published thickness in micrometres, or 0 when none is published for this name.
+///
+/// * AN800 / AN350 / AN150 nitride cores, only when `source` names that platform:
+///   0.80 / 0.35 / 0.15 µm. LIGENTEC,
+///   <https://www.ligentec.com/faq/an800-vs-an350/> and
+///   <https://www.ligentec.com/faq/faq-which-chip-types/>.
+/// * Generic silicon core 0.22 µm, silicon nitride 0.35 µm, oxide cladding and
+///   buried oxide 3.0 µm, TiN heater 0.75 µm, waveguide etch 0.13 µm
+///   (0.22 film minus the 0.09 slab). gdsfactory's generic LayerStack,
+///   <https://gdsfactory.github.io/gdsfactory7/notebooks/03_layer_stack.html>,
+///   which cites Chrostowski et al., doi:10.1515/nanoph-2013-0034.
+///
+/// A second nitride level, a foundry heater, a rib etch and a deep trench have no
+/// published thickness here, so they stay 0 until the user sets one.
+fn cited_um(token: &str, kind: Kind, source: &str) -> f64 {
+    let src = source.to_ascii_lowercase();
+    match (kind, token) {
+        (Kind::Core, "x1" | "x1p") if src.contains("an800") => 0.8,
+        (Kind::Core, "x1" | "x1p") if src.contains("an350") => 0.35,
+        (Kind::Core, "x1" | "x1p") if src.contains("an150") => 0.15,
+        (Kind::Core, "sin" | "nitride" | "wgn") => 0.35,
+        (Kind::Core, "core" | "wg" | "waveguide" | "strip") => 0.22,
+        (Kind::Cladding, "box" | "buried" | "boxoxide" | "clad" | "cladding" | "wgclad" | "wgnclad") => 3.0,
+        (Kind::Heater, "heater" | "mh" | "tin" | "mheater") => 0.75,
+        (Kind::Trench, "trench" | "deepetch") => 0.13,
+        _ => 0.0,
+    }
+}
+
+fn photo_color(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Core => "#bf7fff",
+        Kind::Cladding => "#d0e4f5",
+        Kind::Trench => "#8c848c",
+        Kind::Heater => "#01c853",
+        Kind::Via => "#ede500",
+        Kind::Pad => "#008080",
+        _ => "#aaaaaa",
+    }
+}
+
+fn role_word(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Core => "core",
+        Kind::Cladding => "cladding",
+        Kind::Trench => "trench",
+        Kind::Heater => "heater",
+        Kind::Via => "via",
+        Kind::Pad => "pad",
+        _ => "layer",
+    }
+}
+
+/// Builds a photonics stack from layer-map rows. Names that are not a core, cladding,
+/// heater, trench, via or pad are returned unplaced; the map still loads.
+fn photonic_stack(rows: &[&MapEntry], source: &str) -> Result<(Tech, Vec<String>)> {
+    struct Row {
+        rank: u8,
+        layer: Layer,
+    }
+    let mut placed: Vec<Row> = Vec::new();
+    let mut unknown = Vec::new();
+    let mut seen = BTreeSet::new();
+    for e in rows {
+        let token = layer_token(&e.name);
+        if token.is_empty() || non_material(&token) {
+            unknown.push(e.label());
+            continue;
+        }
+        let Some(kind) = photonic_kind(&token) else {
+            unknown.push(e.label());
+            continue;
+        };
+        if !seen.insert(e.key) {
+            continue;
+        }
+        let mut id = token.clone();
+        let mut n = 2;
+        while placed.iter().any(|r| r.layer.id == id) {
+            id = format!("{token}_{n}");
+            n += 1;
+        }
+        let pretty = e.name.split(['(', '.']).next().unwrap_or(&e.name).trim();
+        placed.push(Row {
+            rank: photonic_rank(kind, &token),
+            layer: Layer {
+                id,
+                name: format!("{pretty} {}", role_word(kind)),
+                kind,
+                thickness: cited_um(&token, kind, source),
+                color: photo_color(kind).into(),
+                gds: vec![format!("{}/{}", e.key.0, e.key.1)],
+                visible: true,
+                opacity: 1.0,
+                glass: Some(kind.glass()),
+                sidewall_deg: 0.0,
+                etch_depth_um: None,
+            },
+        });
+    }
+    // Pads close the metal band. Heaters and vias keep the order they have in the map,
+    // so a via that is drawn between two metals stays between them.
+    placed.sort_by(|a, b| {
+        let band = |r: &Row| if r.layer.kind == Kind::Pad { r.rank + 1 } else { r.rank };
+        band(a).cmp(&band(b))
+    });
+    let mut t = Tech {
+        name: "photonic".into(),
+        description: "Photonics stack from layer names. Thickness 0 means no published number for that layer. \
+AN800/AN350/AN150 SiN cores are 800/350/150 nm when the layer map name says so (LIGENTEC). \
+Generic silicon core 220 nm, SiN 350 nm, oxide cladding 3 um, TiN heater 750 nm from z = 1.1 um, \
+waveguide etch 130 nm (gdsfactory LayerStack)."
+            .into(),
+        gate_oxide: gox(),
+        mim_dielectric: mimox(),
+        substrate: 1.0,
+        bare_active: None,
+        translucent: false,
+        photonics: true,
+        layers: placed.into_iter().map(|r| r.layer).collect(),
+    };
+    t.complete();
+    t.validate()?;
+    Ok((t, unknown))
+}
+
 /// One row of a layer map.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct MapEntry {
@@ -1065,6 +1385,7 @@ mod tests {
             .collect();
         let (t, unknown) = Tech::from_map(&names, None).unwrap();
         t.validate().unwrap();
+        assert!(!t.photonics);
         assert_eq!(unknown, ["foo"]);
         assert_eq!(t.layers[t.lookup((8, 0)).unwrap()].id, "met3");
         assert_eq!(t.layers[t.lookup((7, 0)).unwrap()].id, "via2");
@@ -1117,5 +1438,100 @@ mod tests {
         let id = |k| t.layers[t.lookup(k).unwrap()].id.clone();
         assert_eq!([id((102, 1)), id((112, 1)), id((122, 1)), id((120, 1))], ["met3", "via2", "met4", "via3"]);
         assert!(t.index("met5").is_none());
+        assert!(!t.photonics);
+    }
+
+    fn lyp_row(name: &str, layer: u16, datatype: u16) -> String {
+        format!("<properties><name>{name} ({layer}/{datatype})</name><source>{layer}/{datatype}@1</source></properties>")
+    }
+
+    /// Used names from 200mm_LIGENTEC_AN800.lyp. They are not CMOS layers, so the map
+    /// must load, stack the published 800 nm core, and leave the drawn cell alone.
+    #[test]
+    fn ligentec_an800_names_load_as_photonics() {
+        let used = [
+            ("X1P", 2u16, 0u16),
+            ("X1PIN", 2, 2),
+            ("P1P", 30, 0),
+            ("VIA", 31, 0),
+            ("P1R", 32, 0),
+            ("P1PAD", 33, 0),
+            ("LC1", 50, 0),
+            ("CHS", 100, 0),
+            ("CSL", 100, 2),
+            ("FPIN", 101, 2),
+        ];
+        let text = format!("<layer-properties>{}</layer-properties>", used.iter().map(|(n, l, d)| lyp_row(n, *l, *d)).collect::<String>());
+        let map = parse_layermap(&text);
+        let mut cell = crate::gds::Cell { name: "T".into(), ..Default::default() };
+        for (_, l, d) in used {
+            cell.add_rect((l, d), 0, 0, 1000, 500);
+        }
+        cell.labels.push(crate::gds::Label { key: (2, 0), at: [0, 0], text: "wg".into() });
+        let lib = Library::from_cells("L", vec![cell]).unwrap();
+        let (t, unknown) = Tech::from_map_with(&map, Some(&lib), Some("200mm_LIGENTEC_AN800.lyp")).unwrap();
+        assert!(t.photonics);
+        assert!(unknown.iter().any(|n| n.contains("X1PIN")));
+        assert!(unknown.iter().any(|n| n.contains("FPIN")));
+        assert!(unknown.iter().any(|n| n.contains("CHS")));
+        assert!(unknown.iter().any(|n| n.contains("CSL")));
+        let layer = |k| &t.layers[t.lookup(k).unwrap()];
+        assert_eq!(layer((2, 0)).kind, Kind::Core);
+        assert!((layer((2, 0)).thickness - 0.8).abs() < 1e-12, "AN800 core is 800 nm");
+        assert_eq!(layer((30, 0)).kind, Kind::Heater);
+        assert_eq!(layer((32, 0)).kind, Kind::Heater);
+        assert_eq!(layer((30, 0)).thickness, 0.0, "P1 thickness is not published");
+        assert_eq!(layer((31, 0)).kind, Kind::Via);
+        assert_eq!(layer((33, 0)).kind, Kind::Pad);
+        assert_eq!(layer((50, 0)).kind, Kind::Trench);
+        assert_eq!(layer((50, 0)).thickness, 0.0);
+        assert!(t.lookup((2, 2)).is_none());
+        let i = t.lookup((2, 0)).unwrap();
+        let (z0, z1) = t.solids().into_iter().find(|s| s.layer == i).map(|s| (s.z0, s.z1)).unwrap();
+        assert!((z0 - 0.0).abs() < 1e-12 && (z1 - 0.8).abs() < 1e-12);
+        let sc = crate::scene::Scene::build(&lib, t, 0);
+        assert_eq!(sc.lib.cells[sc.top].labels.len(), 1, "transistor extraction must not rewrite the cell");
+        assert!(sc.lib.layer_counts().keys().all(|k| k.0 != crate::devices::DERIVED));
+    }
+
+    /// The real layer-properties file, when `LIGENTEC_LYP` points at it.
+    #[test]
+    fn real_an800_lyp_loads_when_present() {
+        let Ok(path) = std::env::var("LIGENTEC_LYP") else { return };
+        let text = std::fs::read_to_string(&path).unwrap();
+        let map = parse_layermap(&text);
+        assert!(map.len() > 10, "the layer properties file should parse");
+        let used = [(2, 0), (2, 2), (30, 0), (31, 0), (32, 0), (33, 0), (50, 0), (100, 0), (100, 2), (101, 2)];
+        let mut cell = crate::gds::Cell { name: "T".into(), ..Default::default() };
+        for k in used {
+            cell.add_rect(k, 0, 0, 1000, 500);
+        }
+        let lib = Library::from_cells("L", vec![cell]).unwrap();
+        let (t, _) = Tech::from_map_with(&map, Some(&lib), Some(&path)).unwrap();
+        assert!(t.photonics);
+        assert_eq!(t.layers[t.lookup((2, 0)).unwrap()].kind, Kind::Core);
+        assert!((t.layers[t.lookup((2, 0)).unwrap()].thickness - 0.8).abs() < 1e-12);
+        assert!(t.layers.iter().all(|l| !l.kind.derived()));
+    }
+
+    /// Generic role names take the gdsfactory LayerStack figures, not a foundry stack.
+    #[test]
+    fn generic_photonics_stack_uses_cited_heights() {
+        let map = parse_layermap("box drawing 1 0\ncore drawing 2 0\ntrench drawing 3 0\nclad drawing 4 0\nheater drawing 5 0\n");
+        let (t, unknown) = Tech::from_map(&map, None).unwrap();
+        assert!(unknown.is_empty(), "{unknown:?}");
+        assert!(t.photonics);
+        t.validate().unwrap();
+        let span = |id: &str| {
+            let i = t.index(id).unwrap();
+            t.solids().into_iter().find(|s| s.layer == i).map(|s| (s.z0, s.z1)).unwrap()
+        };
+        let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9;
+        assert!(near(span("box"), (-3.0, 0.0)), "{:?}", span("box"));
+        assert!(near(span("core"), (0.0, 0.22)), "{:?}", span("core"));
+        assert!(near(span("trench"), (0.09, 0.22)), "{:?}", span("trench"));
+        assert!(near(span("clad"), (0.0, 3.0)), "{:?}", span("clad"));
+        assert!(near(span("heater"), (1.1, 1.85)), "{:?}", span("heater"));
+        assert!(t.layers.iter().all(|l| l.kind != Kind::Diffusion && l.kind != Kind::Poly));
     }
 }
