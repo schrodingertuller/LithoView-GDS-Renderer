@@ -119,7 +119,7 @@ For other processes, use one of these:
   - KLayout `.lyp`
   - Plain text: `name layer datatype`
 
-Photonics thicknesses are published numbers only. AN800, AN350 and AN150 silicon-nitride cores are 800 nm, 350 nm and 150 nm when the layer-map file name says so ([LIGENTEC](https://www.ligentec.com/faq/an800-vs-an350/), [platform modules](https://www.ligentec.com/faq/faq-which-chip-types/)). Generic names use the [gdsfactory LayerStack](https://gdsfactory.github.io/gdsfactory7/notebooks/03_layer_stack.html): 220 nm silicon core, 350 nm silicon nitride, 3 µm oxide cladding, a 750 nm TiN heater whose bottom is at 1.1 µm, and a 130 nm waveguide etch. A layer with no published thickness is listed and not extruded until you set it. X1/X2, P1 and RIB/LoCA follow LIGENTEC's public module names; pins and blockages stay in the top view.
+Photonics thicknesses are the targets in LIGENTEC's LNA1.5 Design Manual v1.1.2 (C. Op de Beeck, 30 September 2025): X1 silicon nitride 800 nm and the top oxides 650 nm and 4 µm (§2.1), X3 silicon nitride 350 nm (§2.2), lithium niobate 300 nm (§2.3), the LNA-M1 aluminum electrode 1 µm (§2.4), and the ATD/TRN etch 150 µm (§2.6). A layer the manual does not give a thickness, including the P1 heater metals, vias, pads and rib etch, is listed and not extruded. Pins and blockages stay in the top view.
 
 - `--map 68/20=M1` for single layers.
 - `lithoview tech sky130 > my.json`, edit, then `--tech my.json`. This is the way to enter real thicknesses.

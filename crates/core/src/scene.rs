@@ -112,7 +112,9 @@ impl Scene {
     pub fn build(lib: &Library, tech: Tech, top: usize) -> Scene {
         // Photonics maps have no transistor masks. Leave the drawn hierarchy alone.
         let (lib, notes) = if tech.photonics { (lib.clone(), Vec::new()) } else { derive(lib, &tech, top) };
-        let top = lib.tops[0];
+        // `derive` rebuilds the library and records the opened cell as `tops[0]`.
+        // A photonics scene keeps the file, so that index would be a different cell.
+        let top = if tech.photonics { top } else { lib.tops[0] };
         let lib = Arc::new(lib);
         let has = |id: &str| lib.layer_counts().keys().any(|k| tech.lookup(*k).is_some_and(|l| tech.layers[l].id == id));
         let doping = Doping::of(&tech, has("nimplant"), has("pimplant"));

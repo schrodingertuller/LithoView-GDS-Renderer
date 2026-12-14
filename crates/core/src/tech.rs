@@ -658,6 +658,7 @@ impl Tech {
         let mut film = 0.0f64;
         let mut cover = 0.0f64;
         let mut metal: Option<f64> = None;
+        let mut prev_film: Option<String> = None;
         for (i, l) in self.layers.iter().enumerate() {
             let t = l.thickness;
             let push = |z0: f64, z1: f64| body(l, i, z0, z1, None, Part::Body);
@@ -672,17 +673,22 @@ impl Tech {
                     cover = cover.max(t);
                 }
                 Kind::Core => {
-                    out.push(push(film, film + t));
-                    film += t;
+                    let z0 = film + interlayer_um(prev_film.as_deref(), &l.id);
+                    out.push(push(z0, z0 + t));
+                    film = z0 + t;
                     cover = cover.max(film);
+                    prev_film = Some(l.id.clone());
                 }
+                // ATD/TRN etch depth is into the chip. Other trenches, when a thickness
+                // is set, occupy the top of the film and are not subtracted from it.
+                Kind::Trench if matches!(l.id.as_str(), "trn" | "atd") => out.push(push(film - t, film)),
                 Kind::Trench => {
                     let top = if film > 0.0 { film } else { t };
                     let z0 = (top - t).max(0.0);
                     out.push(push(z0, top.max(z0 + t)));
                 }
                 Kind::Heater => {
-                    let z0 = metal.unwrap_or_else(|| heater_zmin(&l.id).filter(|z| *z + 1e-9 >= film).unwrap_or(cover.max(film)));
+                    let z0 = metal.unwrap_or(cover.max(film));
                     out.push(push(z0, z0 + t));
                     metal = Some(z0 + t);
                 }
@@ -960,11 +966,14 @@ fn lower_oxide(id: &str) -> bool {
     matches!(id, "box" | "buried" | "boxoxide")
 }
 
-/// Bottom of a generic TiN heater, in micrometres.
-/// gdsfactory LayerStack `zmin_heater = 1.1`,
-/// <https://gdsfactory.github.io/gdsfactory7/notebooks/03_layer_stack.html>.
-fn heater_zmin(id: &str) -> Option<f64> {
-    matches!(id, "heater" | "mh" | "tin" | "mheater").then_some(1.1)
+/// Oxide gap the LNA1.5 design manual states between two films, in micrometres.
+/// ILO1 between X1 and X3 is 200 nm (§2.2). ILO2 between X3 and LNA is 100 nm (§2.3).
+fn interlayer_um(below: Option<&str>, id: &str) -> f64 {
+    match (below, id) {
+        (Some("x1" | "x1p"), "x3" | "x3p") => 0.2,
+        (Some("x3" | "x3p"), "lna" | "lnap") => 0.1,
+        _ => 0.0,
+    }
 }
 
 /// First alphanumeric token of a layer name, joining a second word when it is a role
@@ -997,22 +1006,19 @@ fn non_material(token: &str) -> bool {
 
 /// Role of a photonics layer name, or `None` when it is not one.
 ///
-/// Generic words are the gdsfactory layer-stack names. LIGENTEC module codes are the
-/// ones published on <https://www.ligentec.com/technology/> and
-/// <https://www.ligentec.com/faq/faq-which-chip-types/>: X2 is the second nitride
-/// level, P1 is the heater, RIB is the partial waveguide etch, and LoCA is the local
-/// cladding opening (`LC1` in the layer-properties file). X1 is the first nitride
-/// level in that naming. The public nazca client docstrings also call X1 and X2
-/// waveguides and describe a VIA between P1P and P1R
-/// (<https://github.com/nickersonm/nazca-design/blob/3e9917a4061feb09a47ec98d3fe20098797f2137/retrieve_apis/api/pdk_ligentec.py>).
+/// Names follow LIGENTEC's LNA1.5 Design Manual v1.1.2 (30 September 2025): X1 and X3
+/// are the nitride films, LNA the lithium-niobate film, LNA-M1 the electrode, P1/P1W
+/// the heater metals, and TRN/ATD the deep trench. Pins and blockages are not material.
 fn photonic_kind(token: &str) -> Option<Kind> {
     Some(match token {
-        "core" | "wg" | "waveguide" | "strip" | "sin" | "nitride" | "wgn" | "x1" | "x1p" | "x2" | "x2p" => Kind::Core,
-        "box" | "buried" | "boxoxide" | "clad" | "cladding" | "wgclad" | "wgnclad" => Kind::Cladding,
-        "heater" | "mh" | "tin" | "mheater" | "p1" | "p1p" | "p1r" => Kind::Heater,
-        "trench" | "deeptrench" | "deepetch" | "trn" | "rib" | "ribc" | "riba" | "loca" | "lc1" => Kind::Trench,
-        "via" | "via1" => Kind::Via,
-        "p1pad" | "padopen" => Kind::Pad,
+        "core" | "wg" | "waveguide" | "strip" | "sin" | "nitride" | "wgn" | "x1" | "x1p" | "x2" | "x2p" | "x3" | "x3p" | "lna" | "lnap" => {
+            Kind::Core
+        }
+        "box" | "buried" | "boxoxide" | "clad" | "cladding" | "wgclad" | "wgnclad" | "tox1" | "tox2" => Kind::Cladding,
+        "heater" | "mh" | "tin" | "mheater" | "p1" | "p1p" | "p1r" | "p1w" | "p1wp" | "p1wr" | "lnam1" | "lnam1p" => Kind::Heater,
+        "trench" | "deeptrench" | "deepetch" | "trn" | "atd" | "rib" | "ribc" | "riba" | "loca" | "lc1" => Kind::Trench,
+        "via" | "via1" | "lnam1via" | "p1wvia" => Kind::Via,
+        "p1pad" | "p1wpad" | "lnam1pad" | "padopen" => Kind::Pad,
         _ => return None,
     })
 }
@@ -1030,31 +1036,25 @@ fn photonic_rank(kind: Kind, token: &str) -> u8 {
     }
 }
 
-/// Published thickness in micrometres, or 0 when none is published for this name.
+/// Thickness in micrometres from LIGENTEC's LNA1.5 Design Manual v1.1.2
+/// (C. Op de Beeck, 30 September 2025). The value is the table target, not the tolerance.
 ///
-/// * AN800 / AN350 / AN150 nitride cores, only when `source` names that platform:
-///   0.80 / 0.35 / 0.15 µm. LIGENTEC,
-///   <https://www.ligentec.com/faq/an800-vs-an350/> and
-///   <https://www.ligentec.com/faq/faq-which-chip-types/>.
-/// * Generic silicon core 0.22 µm, silicon nitride 0.35 µm, oxide cladding and
-///   buried oxide 3.0 µm, TiN heater 0.75 µm, waveguide etch 0.13 µm
-///   (0.22 film minus the 0.09 slab). gdsfactory's generic LayerStack,
-///   <https://gdsfactory.github.io/gdsfactory7/notebooks/03_layer_stack.html>,
-///   which cites Chrostowski et al., doi:10.1515/nanoph-2013-0034.
+/// * X1 silicon nitride 800 nm, top oxide TOX1 650 nm, top oxide TOX2 4000 nm (§2.1).
+/// * X3 silicon nitride 350 nm (§2.2).
+/// * LNA lithium niobate 300 nm (§2.3).
+/// * LNA-M1 aluminum 1000 nm (§2.4).
+/// * ATD etch depth 150 µm, which is the TRN trench (§2.6).
 ///
-/// A second nitride level, a foundry heater, a rib etch and a deep trench have no
-/// published thickness here, so they stay 0 until the user sets one.
-fn cited_um(token: &str, kind: Kind, source: &str) -> f64 {
-    let src = source.to_ascii_lowercase();
-    match (kind, token) {
-        (Kind::Core, "x1" | "x1p") if src.contains("an800") => 0.8,
-        (Kind::Core, "x1" | "x1p") if src.contains("an350") => 0.35,
-        (Kind::Core, "x1" | "x1p") if src.contains("an150") => 0.15,
-        (Kind::Core, "sin" | "nitride" | "wgn") => 0.35,
-        (Kind::Core, "core" | "wg" | "waveguide" | "strip") => 0.22,
-        (Kind::Cladding, "box" | "buried" | "boxoxide" | "clad" | "cladding" | "wgclad" | "wgnclad") => 3.0,
-        (Kind::Heater, "heater" | "mh" | "tin" | "mheater") => 0.75,
-        (Kind::Trench, "trench" | "deepetch") => 0.13,
+/// P1, P1W, VIA, pads, RIB and LC1 have no thickness in that manual, so they stay 0.
+fn cited_um(token: &str, _kind: Kind, _source: &str) -> f64 {
+    match token {
+        "x1" | "x1p" => 0.8,
+        "x3" | "x3p" => 0.35,
+        "lna" | "lnap" => 0.3,
+        "lnam1" | "lnam1p" => 1.0,
+        "tox1" => 0.65,
+        "tox2" => 4.0,
+        "trn" | "atd" => 150.0,
         _ => 0.0,
     }
 }
@@ -1138,10 +1138,9 @@ fn photonic_stack(rows: &[&MapEntry], source: &str) -> Result<(Tech, Vec<String>
     });
     let mut t = Tech {
         name: "photonic".into(),
-        description: "Photonics stack from layer names. Thickness 0 means no published number for that layer. \
-AN800/AN350/AN150 SiN cores are 800/350/150 nm when the layer map name says so (LIGENTEC). \
-Generic silicon core 220 nm, SiN 350 nm, oxide cladding 3 um, TiN heater 750 nm from z = 1.1 um, \
-waveguide etch 130 nm (gdsfactory LayerStack)."
+        description: "Photonics stack from layer names. Thicknesses are the targets in LIGENTEC's \
+LNA1.5 Design Manual v1.1.2: X1 800 nm, X3 350 nm, LNA 300 nm, LNA-M1 1000 nm, \
+TOX1 650 nm, TOX2 4 um, ATD/TRN etch 150 um. A thickness of 0 is not stated there and is not extruded."
             .into(),
         gate_oxide: gox(),
         mim_dielectric: mimox(),
@@ -1490,8 +1489,56 @@ mod tests {
         let (z0, z1) = t.solids().into_iter().find(|s| s.layer == i).map(|s| (s.z0, s.z1)).unwrap();
         assert!((z0 - 0.0).abs() < 1e-12 && (z1 - 0.8).abs() < 1e-12);
         let sc = crate::scene::Scene::build(&lib, t, 0);
+        assert_eq!(sc.top, 0);
         assert_eq!(sc.lib.cells[sc.top].labels.len(), 1, "transistor extraction must not rewrite the cell");
         assert!(sc.lib.layer_counts().keys().all(|k| k.0 != crate::devices::DERIVED));
+    }
+
+    /// `lib.tops[0]` is the first root, which is not the cell open_layout selected.
+    #[test]
+    fn photonics_keeps_the_opened_cell() {
+        let map = parse_layermap("X1P 2 0\n");
+        let mut small = crate::gds::Cell { name: "SMALL".into(), ..Default::default() };
+        small.add_rect((2, 0), 0, 0, 10, 10);
+        let mut top = crate::gds::Cell { name: "TOP".into(), ..Default::default() };
+        top.add_rect((2, 0), 0, 0, 4000, 2000);
+        top.labels.push(crate::gds::Label { key: (2, 0), at: [0, 0], text: "top".into() });
+        let lib = Library::from_cells("L", vec![small, top]).unwrap();
+        assert_eq!(lib.tops[0], 0, "the first root is not TOP");
+        let (t, _) = Tech::from_map(&map, Some(&lib)).unwrap();
+        let sc = crate::scene::Scene::build(&lib, t, 1);
+        assert_eq!(sc.top, 1);
+        assert_eq!(sc.lib.cells[sc.top].name, "TOP");
+        assert_eq!(sc.lib.cells[sc.top].labels.len(), 1);
+    }
+
+    /// Targets from LIGENTEC LNA1.5 Design Manual v1.1.2. Unstated films stay flat.
+    #[test]
+    fn manual_thicknesses_only() {
+        let map = parse_layermap("X1P 2 0\nX3P 70 0\nLNAP 301 0\nLNAM1P 330 0\nP1P 30 0\nTRN 100 4\nLC1 50 0\n");
+        let (t, unknown) = Tech::from_map(&map, None).unwrap();
+        assert!(unknown.is_empty(), "{unknown:?}");
+        let th = |id: &str| t.layers[t.index(id).unwrap()].thickness;
+        assert!((th("x1p") - 0.8).abs() < 1e-12);
+        assert!((th("x3p") - 0.35).abs() < 1e-12);
+        assert!((th("lnap") - 0.3).abs() < 1e-12);
+        assert!((th("lnam1p") - 1.0).abs() < 1e-12);
+        assert!((th("trn") - 150.0).abs() < 1e-12);
+        assert_eq!(th("p1p"), 0.0);
+        assert_eq!(th("lc1"), 0.0);
+        let span = |id: &str| {
+            let i = t.index(id).unwrap();
+            t.solids().into_iter().find(|s| s.layer == i).map(|s| (s.z0, s.z1)).unwrap()
+        };
+        let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9;
+        assert!(near(span("x1p"), (0.0, 0.8)), "{:?}", span("x1p"));
+        // ILO1 200 nm between X1 and X3, then ILO2 100 nm between X3 and LNA.
+        assert!(near(span("x3p"), (1.0, 1.35)), "{:?}", span("x3p"));
+        assert!(near(span("lnap"), (1.45, 1.75)), "{:?}", span("lnap"));
+        assert!(near(span("lnam1p"), (1.75, 2.75)), "{:?}", span("lnam1p"));
+        assert!(near(span("trn"), (1.75 - 150.0, 1.75)), "{:?}", span("trn"));
+        assert!(near(span("p1p"), (0.0, 0.0)), "{:?}", span("p1p"));
+        assert!(near(span("lc1"), (0.0, 0.0)), "{:?}", span("lc1"));
     }
 
     /// The real layer-properties file, when `LIGENTEC_LYP` points at it.
@@ -1514,24 +1561,19 @@ mod tests {
         assert!(t.layers.iter().all(|l| !l.kind.derived()));
     }
 
-    /// Generic role names take the gdsfactory LayerStack figures, not a foundry stack.
+    /// Names the design manual does not dimension are kept, and not extruded.
     #[test]
-    fn generic_photonics_stack_uses_cited_heights() {
+    fn unnamed_thicknesses_stay_flat() {
         let map = parse_layermap("box drawing 1 0\ncore drawing 2 0\ntrench drawing 3 0\nclad drawing 4 0\nheater drawing 5 0\n");
         let (t, unknown) = Tech::from_map(&map, None).unwrap();
         assert!(unknown.is_empty(), "{unknown:?}");
         assert!(t.photonics);
         t.validate().unwrap();
-        let span = |id: &str| {
+        for id in ["box", "core", "trench", "clad", "heater"] {
+            assert_eq!(t.layers[t.index(id).unwrap()].thickness, 0.0, "{id}");
             let i = t.index(id).unwrap();
-            t.solids().into_iter().find(|s| s.layer == i).map(|s| (s.z0, s.z1)).unwrap()
-        };
-        let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9;
-        assert!(near(span("box"), (-3.0, 0.0)), "{:?}", span("box"));
-        assert!(near(span("core"), (0.0, 0.22)), "{:?}", span("core"));
-        assert!(near(span("trench"), (0.09, 0.22)), "{:?}", span("trench"));
-        assert!(near(span("clad"), (0.0, 3.0)), "{:?}", span("clad"));
-        assert!(near(span("heater"), (1.1, 1.85)), "{:?}", span("heater"));
-        assert!(t.layers.iter().all(|l| l.kind != Kind::Diffusion && l.kind != Kind::Poly));
+            let (z0, z1) = t.solids().into_iter().find(|s| s.layer == i).map(|s| (s.z0, s.z1)).unwrap();
+            assert_eq!((z0, z1), (0.0, 0.0), "{id}");
+        }
     }
 }

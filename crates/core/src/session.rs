@@ -74,7 +74,7 @@ impl Session {
                     None => {
                         let (t, unknown) = Tech::from_map_with(&names, Some(&lib), Some(&m.to_string_lossy()))?;
                         if t.photonics {
-                            notes.push("photonics mode: core, cladding, heater metal and trenches are stacked, and transistor extraction is skipped. A thickness of 0 has no published number and is not extruded.".into());
+                            notes.push("photonics mode: core, cladding, heater metal and trenches are stacked, and transistor extraction is skipped. Thicknesses are the targets in LIGENTEC's LNA1.5 Design Manual v1.1.2; a thickness of 0 is not stated there and is not extruded.".into());
                         }
                         if !unknown.is_empty() {
                             notes.push(format!("not placed in the stack: {}", unknown.join(", ")));
