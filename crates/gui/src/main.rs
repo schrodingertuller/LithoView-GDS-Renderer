@@ -2723,8 +2723,19 @@ fn paint_section(paint: &egui::Painter, rect: egui::Rect, sc: &litho_core::scene
         paint.rect_filled(egui::Rect::from_min_max(Pos2::new(rect.left(), y(z1)), rect.right_bottom()), 0.0, c);
     };
     paint.rect_filled(rect, 0.0, rgb(litho_core::image::mix(BG, OXIDE, 0.22)));
-    fill(0.0f64.min(hi), rgb(STI));
-    fill((-sc.tech.sti()).min(hi), rgb(litho_core::image::mix(BG, SILICON, 0.6)));
+    let films = sc.tech.die_films();
+    if films.is_empty() && !sc.tech.photonics {
+        fill(0.0f64.min(hi), rgb(STI));
+        fill((-sc.tech.sti()).min(hi), rgb(litho_core::image::mix(BG, SILICON, 0.6)));
+    } else {
+        for f in films {
+            let y0 = y(f.z1.min(hi));
+            let y1 = y(f.z0.max(lo));
+            if y1 > y0 {
+                paint.rect_filled(egui::Rect::from_min_max(Pos2::new(rect.left(), y0), Pos2::new(rect.right(), y1)), 0.0, rgb(f.rgb));
+            }
+        }
+    }
     for b in &s.slabs {
         paint.add(egui::Shape::convex_polygon(
             vec![
