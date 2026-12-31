@@ -21,7 +21,7 @@ let layoutSize = 0; // set once the layout is read; until then nothing is explod
 let solids = [];
 function thick(kind) { return Math.max(...tech.layers.filter(l => l.kind === kind).map(l => l.thickness), -Infinity); }
 const flat = k => k === 'marker' || k === 'active' || k === 'implant'; // masks have no body
-function sti() { const t = thick('active'); return t > 0 ? t : 0.3; }
+function sti() { if (tech.photonics) return 0; const t = thick('active'); return t > 0 ? t : 0.3; }
 // The group a layer rises with in the exploded view, or null where it stays.
 function liftOf(i) {
   const k = tech.layers[i].kind;
@@ -33,7 +33,7 @@ function liftOf(i) {
     const g = liftOf(a);
     return g === null || (g.startsWith('layer') && tech.layers[i].place.side !== 'level') ? 'layer' + i : g;
   }
-  return ['metal', 'mim', 'pad'].includes(k) ? 'layer' + i : null;
+  return ['core', 'cladding', 'trench', 'heater', 'metal', 'mim', 'pad'].includes(k) ? 'layer' + i : null;
 }
 // Added layers sit above, level with or below another layer, or the silicon (-1).
 function anchorOf(i) {
@@ -60,7 +60,45 @@ function lifts(list) {
   const has = g => list.some(q => q.z1 > q.z0 && liftOf(q.layer) === g);
   return [...['wells', 'devices'].filter(has), ...tech.layers.map((_, i) => 'layer' + i).filter(has)];
 }
+function body(l, i, z0, z1, part = false) {
+  const h = Math.max(z1 - z0, 0);
+  let sh = l.etch_depth_um > 0 ? l.etch_depth_um : h;
+  if (!(sh > 0)) sh = h;
+  sh = Math.min(Math.max(sh, 0), h);
+  return { layer: i, z0, z1, part, sidewall: l.sidewall_deg || 0, slopeFrom: h > 0 ? z1 - sh : z0 };
+}
+function photonicStack() {
+  const out = [];
+  let film = 0, cover = 0, metal = null, prev = null, x1 = null;
+  const lower = id => id === 'box' || id === 'buried' || id === 'boxoxide';
+  const gap = (below, id) => (below === 'x1' || below === 'x1p') && (id === 'x3' || id === 'x3p') ? 0.2 : (below === 'x3' || below === 'x3p') && (id === 'lna' || id === 'lnap') ? 0.1 : 0;
+  const p1 = id => ['p1', 'p1p', 'p1w', 'p1wp'].includes(id) ? 1.75 : null;
+  tech.layers.forEach((l, i) => {
+    const t = l.thickness, push = (z0, z1) => out.push(body(l, i, z0, z1));
+    if (!(t > 0) || l.kind === 'marker') { push(0, 0); return; }
+    if (l.kind === 'cladding' && lower(l.id)) push(-t, 0);
+    else if (l.kind === 'cladding' && l.id === 'tox1') { const z0 = x1 ?? film; push(z0, z0 + t); cover = Math.max(cover, z0 + t); }
+    else if (l.kind === 'cladding' && l.id === 'tox2') { const z0 = Math.max(cover, x1 ?? film); push(z0, z0 + t); cover = Math.max(cover, z0 + t); }
+    else if (l.kind === 'cladding') { push(0, t); cover = Math.max(cover, t); }
+    else if (l.kind === 'core') {
+      const z0 = film + gap(prev, l.id);
+      push(z0, z0 + t); film = z0 + t; cover = Math.max(cover, film);
+      if (l.id === 'x1' || l.id === 'x1p') x1 = film;
+      prev = l.id;
+    } else if (l.kind === 'trench' && (l.id === 'trn' || l.id === 'atd')) push(0, 0);
+    else if (l.kind === 'trench') { const top = film > 0 ? film : t, z0 = Math.max(top - t, 0); push(z0, Math.max(top, z0 + t)); }
+    else if (l.kind === 'heater') {
+      const lift = p1(l.id), z0 = lift !== null ? (x1 ?? film) + lift : (metal ?? film);
+      push(z0, z0 + t); metal = z0 + t;
+    } else if (l.kind === 'via' || l.kind === 'pad') {
+      const z0 = metal ?? Math.max(cover, film);
+      push(z0, z0 + t); metal = z0 + t;
+    } else push(0, 0);
+  });
+  return out;
+}
 function stack() {
+  if (tech.photonics) { solids = photonicStack(); explodeStack(); return; }
   const out = [], S = sti(), well = t => Math.max(t, S + 0.05);
   const wd = thick('well') > 0 ? well(thick('well')) : S;
   const poly = tech.layers.findIndex(l => l.kind === 'poly');
@@ -73,13 +111,6 @@ function stack() {
   const above = l => l ? room(l.id, l.thickness)[0] : 0;
   const under = i => { const m = tech.layers.slice(i).find(l => l.kind === 'metal'); return m ? room(m.id, m.thickness)[1] : 0; };
   const hold = (top, base, need) => need > 1e-9 ? Math.max(top, base + need + 0.05) : top;
-  const body = (l, i, z0, z1, part = false) => {
-    const h = Math.max(z1 - z0, 0);
-    let sh = l.etch_depth_um > 0 ? l.etch_depth_um : h;
-    if (!(sh > 0)) sh = h;
-    sh = Math.min(Math.max(sh, 0), h);
-    return { layer: i, z0, z1, part, sidewall: l.sidewall_deg || 0, slopeFrom: h > 0 ? z1 - sh : z0 };
-  };
   tech.layers.forEach((l, i) => {
     const t = l.thickness, push = (z0, z1, part) => out.push(body(l, i, z0, z1, part));
     switch (l.kind) {
@@ -117,6 +148,11 @@ function stack() {
     const a = side === 'level' ? z0 : side === 'below' ? z0 - t : z1;
     out[out.findIndex(q => q.layer === i)] = body(l, i, a, a + t);
   }
+  solids = out;
+  explodeStack();
+}
+function explodeStack() {
+  const out = solids;
   // Exploded view: groups rise one gap above the last, as Tech::explode does: wells, then
   // the transistors (poly, oxide, channels, diffusion, taps) in one piece, then the back end.
   const spread = explode * layoutSize;
@@ -143,9 +179,12 @@ stack();
 const shown = s => { const l = tech.layers[solids[s].layer]; return l.visible && !flat(l.kind); };
 const solidOf = id => solids.findIndex(s => tech.layers[s.layer].id === id);
 function zRange() {
-  let lo = -sti(), hi = 0.1;
-  for (const i of usedSolids) if (shown(i)) { lo = Math.min(lo, solids[i].z0); hi = Math.max(hi, solids[i].z1); }
-  return [lo - tech.substrate, hi];
+  let lo = tech.photonics ? 0 : -sti(), hi = 0.1;
+  for (const i of usedSolids) if (shown(i)) {
+    if (tech.photonics && ['trn', 'atd'].includes(tech.layers[solids[i].layer].id)) continue;
+    lo = Math.min(lo, solids[i].z0); hi = Math.max(hi, solids[i].z1);
+  }
+  return tech.photonics ? [lo, Math.max(hi, lo + 0.1)] : [lo - tech.substrate, hi];
 }
 
 // ---------------------------------------------------------------- data
@@ -834,11 +873,11 @@ function section() {
     let ta = 0, tb = len; // silicon is limited to the layout
     for (const k of [0, 1]) if (Math.abs(d[k]) > 1e-12) { const u = (B[k] - o[k]) / d[k], v = (B[k + 2] - o[k]) / d[k]; ta = Math.max(ta, Math.min(u, v)); tb = Math.min(tb, Math.max(u, v)); }
     const P = [], C = [], BP = [], BC = [], FP = [], FC = [];
-    if (state.substrate && tb > ta) {
+    if (!tech.photonics && state.substrate && tb > ta) {
       col.set('#4a4f59');
       quad(BP, BC, ta, tb, dieBottom() / state.z, -sti());
     }
-    if (state.trench && tb > ta) { col.set(STI); quad(BP, BC, ta, tb, -sti(), 0); }
+    if (!tech.photonics && state.trench && tb > ta) { col.set(STI); quad(BP, BC, ta, tb, -sti(), 0); }
     hits.forEach((h, s) => {
       const q = solids[s];
       if (q.z1 <= q.z0) return;
@@ -1220,8 +1259,10 @@ function drawStrip() {
   const g = c.getContext('2d'), X = t => t / len * W, Y = z => H - (z - lo) / (hi - lo) * H;
   g.setTransform(r, 0, 0, r, 0, 0);
   g.fillStyle = '#383d45'; g.fillRect(0, 0, W, H);
-  g.fillStyle = STI; g.fillRect(0, Y(0), W, H);       // trench isolation
-  g.fillStyle = '#4f545e'; g.fillRect(0, Y(-sti()), W, H);  // silicon
+  if (!tech.photonics) {
+    g.fillStyle = STI; g.fillRect(0, Y(0), W, H);       // trench isolation
+    g.fillStyle = '#4f545e'; g.fillRect(0, Y(-sti()), W, H);  // silicon
+  }
   hits.forEach((h, s) => {
     const q = solids[s];
     g.fillStyle = colorOf(s);
@@ -1282,7 +1323,7 @@ function restyle() {
   if (well < 0) for (const j of [0, 1, 2, 0, 2, 3]) { P.push(...corners[j], hi - 0.01 - size * 1e-4); C.push(0.25, 0.27, 0.32, 0.4); }
   wall(T, [], S, 0, 1, 1);
   setGeometry(substrate, P, C, 4); setGeometry(trench, T);
-  substrate.visible = state.substrate; trench.visible = trenchTop.visible = state.trench;
+  substrate.visible = state.substrate && !tech.photonics; trench.visible = trenchTop.visible = state.trench && !tech.photonics;
   layerPlanes();
   trenchTop.scale.set(x1 - x0, y1 - y0, 1);
   stiMat.opacity = tech.translucent ? state.trenchGlass : 0.9;
