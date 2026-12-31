@@ -6,6 +6,7 @@ use crate::gds::{LayerKey, Library};
 use crate::geom::{Rect, Xf};
 use crate::scene::Scene;
 use crate::devices::extents;
+use crate::identify::{contradicts, disagrees, key_name, stack, Evidence, Guess};
 use crate::tech::{parse_layermap, Kind, MapEntry, Part, Tech};
 use crate::walk::{walk, Sink};
 use anyhow::{bail, Context, Result};
@@ -26,6 +27,21 @@ pub struct OpenOpts {
     pub cell: Option<String>,
 }
 
+/// Where the layer assignment comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    /// Named by the user: a built-in stack or a JSON file.
+    Given,
+    /// The layer numbers match a built-in process.
+    Numbers,
+    /// The names of a layer map.
+    Names,
+    /// Identified from the shapes.
+    Shapes,
+    /// Nothing is known.
+    Unknown,
+}
+
 pub struct Session {
     pub path: PathBuf,
     /// The file as drawn. The scene works on a derived copy of its hierarchy.
@@ -34,6 +50,13 @@ pub struct Session {
     pub top: usize,
     /// Names from the layer map, if one was loaded.
     pub names: Vec<MapEntry>,
+    /// What every layer looks like, going by its shapes.
+    pub guesses: Arc<Vec<Guess>>,
+    /// What they were made from, to guess again when the user has set some layers.
+    pub evidence: Arc<Evidence>,
+    /// The cell they were made for.
+    pub guess_top: usize,
+    pub origin: Origin,
     sizes: Vec<Rect>,
     pub scene: Scene,
     /// Share of polygons whose layer the stack recognises.
@@ -50,8 +73,11 @@ impl Session {
     pub fn from_library(path: PathBuf, lib: Library, o: &OpenOpts) -> Result<Session> {
         let mut notes = lib.warnings.clone();
         let mut names = Vec::new();
-        let mut tech = match (&o.tech, &o.layermap) {
-            (Some(t), None) => Tech::load(t)?,
+        let top = lib.top(o.cell.as_deref())?;
+        let evidence = Evidence::gather(&lib, top);
+        let guesses = evidence.guess(&Default::default());
+        let (mut tech, origin) = match (&o.tech, &o.layermap) {
+            (Some(t), None) => (Tech::load(t)?, Origin::Given),
             (t, Some(m)) => {
                 let text = std::fs::read_to_string(m).with_context(|| format!("cannot read layer map {}", m.display()))?;
                 names = parse_layermap(&text);
@@ -69,29 +95,51 @@ impl Session {
                                 let _ = t.add_mapping(&id, &format!("{}/{}", e.key.0, e.key.1));
                             }
                         }
-                        t
+                        (t, Origin::Names)
                     }
-                    None => {
-                        let (t, unknown) = Tech::from_map(&names, Some(&lib))?;
-                        if !unknown.is_empty() {
-                            notes.push(format!("not placed in the stack: {}", unknown.join(", ")));
+                    None => match (Tech::from_map(&names, Some(&lib)), stack(&guesses)) {
+                        (Ok((t, unknown)), _) => {
+                            if !unknown.is_empty() {
+                                notes.push(format!("not placed in the stack: {}", unknown.join(", ")));
+                            }
+                            (t, Origin::Names)
                         }
-                        t
+                        (Err(e), Some(t)) => {
+                            notes.push(format!("{e:#}; layers identified from their shapes instead"));
+                            (t, Origin::Shapes)
+                        }
+                        (Err(e), None) => return Err(e),
+                    },
+                }
+            }
+            (None, None) => {
+                let built_in = Tech::detect(&lib).map(|d| d.0);
+                let accident = o.map.is_empty() && built_in.as_ref().is_some_and(|t| contradicts(&guesses, t));
+                match (built_in, stack(&guesses)) {
+                    (Some(t), guess) if !accident || guess.is_none() => (t, Origin::Numbers),
+                    (b, Some(t)) if o.map.is_empty() => {
+                        notes.push(match b {
+                            Some(b) => format!("the layer numbers match {}, but the shapes do not; layers identified from their shapes", b.name),
+                            None => "no built-in process matches these layer numbers; layers identified from their shapes, please check them".into(),
+                        });
+                        (t, Origin::Shapes)
+                    }
+                    _ => {
+                        if o.map.is_empty() {
+                            notes.push("no built-in process matches these layer numbers; assign them with a layer map or layer/datatype=name".into());
+                        }
+                        (Tech::generic(6, true, true), Origin::Unknown)
                     }
                 }
             }
-            (None, None) => match Tech::detect(&lib) {
-                Some((t, _)) => t,
-                None => {
-                    if o.map.is_empty() {
-                        notes.push(
-                            "no built-in process matches these layer numbers; assign them with a layer map or layer/datatype=name".into(),
-                        );
-                    }
-                    Tech::generic(6, true, true)
-                }
-            },
         };
+        if origin == Origin::Names {
+            for g in &guesses {
+                if let Some(l) = tech.lookup(g.key).map(|i| &tech.layers[i]).filter(|l| disagrees(g, l.kind)) {
+                    notes.push(format!("{} is named {} but looks like {}", key_name(g.key), l.id, g.best().id.as_deref().unwrap_or_default()));
+                }
+            }
+        }
         for m in &o.map {
             let (k, n) = m.split_once('=').with_context(|| format!("expected layer/datatype=name, got {m}"))?;
             tech.add_mapping(n.trim(), k.trim())?;
@@ -100,11 +148,11 @@ impl Session {
             let (n, v) = t.split_once('=').with_context(|| format!("expected layer=micrometres, got {t}"))?;
             tech.set_thickness(n.trim(), v.trim().parse().with_context(|| format!("bad thickness in {t}"))?)?;
         }
-        let top = lib.top(o.cell.as_deref())?;
-        Ok(Session::assemble(path, Arc::new(lib), tech, top, names, notes))
+        Ok(Session::assemble(path, Arc::new(lib), tech, top, names, (Arc::new(guesses), Arc::new(evidence)), origin, notes))
     }
 
-    fn assemble(path: PathBuf, lib: Arc<Library>, mut tech: Tech, top: usize, names: Vec<MapEntry>, mut notes: Vec<String>) -> Session {
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(path: PathBuf, lib: Arc<Library>, mut tech: Tech, top: usize, names: Vec<MapEntry>, (guesses, evidence): (Arc<Vec<Guess>>, Arc<Evidence>), origin: Origin, mut notes: Vec<String>) -> Session {
         tech.layers.retain(|l| !(l.kind == Kind::Marker && l.id.starts_with("gds_")));
         let counts = lib.layer_counts();
         let total: usize = counts.values().sum();
@@ -117,13 +165,60 @@ impl Session {
         let scene = Scene::build(&lib, tech, top);
         notes.extend(scene.notes.iter().cloned());
         let sizes = extents(&lib, |_| true);
-        Session { path, scene, lib, top, names, sizes, recognised, notes }
+        Session { path, scene, lib, top, names, guesses, evidence, guess_top: top, origin, sizes, recognised, notes }
     }
 
     /// Rebuilds the scene after the layer mapping or the process changed.
     pub fn set_tech(&mut self, tech: Tech) -> Result<()> {
+        *self = self.with_tech(tech)?()?;
+        Ok(())
+    }
+
+    /// The work of [`Session::set_tech`], to be done on another thread.
+    pub fn with_tech(&self, tech: Tech) -> Result<impl FnOnce() -> Result<Session> + Send + 'static> {
         tech.validate()?;
-        *self = Session::assemble(self.path.clone(), self.lib.clone(), tech, self.top, std::mem::take(&mut self.names), vec![]);
+        let (path, lib, top, names, guess_top) = (self.path.clone(), self.lib.clone(), self.top, self.names.clone(), self.guess_top);
+        let guesses = (self.guesses.clone(), self.evidence.clone());
+        Ok(move || {
+            let mut s = Session::assemble(path, lib, tech, top, names, guesses, Origin::Given, vec![]);
+            s.guess_top = guess_top;
+            Ok(s)
+        })
+    }
+
+    /// Takes over layers that were added to another stack, as far as this one has the layers
+    /// they refer to.
+    pub fn keep_added(&mut self, added: Vec<crate::tech::Layer>) -> Result<()> {
+        let (mut t, mut left) = (self.scene.tech.portable(), added);
+        left.retain(|l| t.index(&l.id).is_none());
+        let before = left.len();
+        // One added layer may need another, so try until nothing more fits.
+        loop {
+            let n = left.len();
+            left.retain(|l| {
+                let mut with = t.clone();
+                with.layers.push(l.clone());
+                with.sort_customs();
+                let ok = with.validate().is_ok();
+                if ok {
+                    t = with;
+                }
+                !ok
+            });
+            if left.len() == n {
+                break;
+            }
+        }
+        if left.len() < before {
+            let (origin, mut notes) = (self.origin, std::mem::take(&mut self.notes));
+            self.set_tech(t)?;
+            self.origin = origin;
+            notes.append(&mut self.notes);
+            self.notes = notes;
+        }
+        if !left.is_empty() {
+            self.notes.push(format!("added layers that do not fit this stack were dropped: {}", left.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join(", ")));
+        }
         Ok(())
     }
 
@@ -136,24 +231,7 @@ impl Session {
     /// Replaces all layer assignments. Generic ids that the stack lacks extend it, while
     /// thicknesses and colours of existing layers are kept.
     pub fn remap(&mut self, assign: &[(LayerKey, Option<String>)]) -> Result<()> {
-        let old = self.scene.tech.portable();
-        let entry = |(k, id): &(LayerKey, Option<String>)| id.as_ref().map(|id| MapEntry { name: id.clone(), purpose: String::new(), key: *k });
-        let rows: Vec<MapEntry> = assign.iter().filter_map(entry).collect();
-        let mut t = if rows.iter().all(|r| old.index(&r.name).is_some()) {
-            old
-        } else {
-            let mut t = Tech::from_map(&rows, None)?.0;
-            for l in &mut t.layers {
-                if let Some(i) = old.index(&l.id) {
-                    *l = old.layers[i].clone();
-                }
-            }
-            t
-        };
-        t.layers.iter_mut().for_each(|l| l.gds.clear());
-        for r in &rows {
-            t.add_mapping(&r.name, &format!("{}/{}", r.key.0, r.key.1))?;
-        }
+        let t = self.scene.tech.assigned(assign)?;
         self.set_tech(t)
     }
 
@@ -247,6 +325,21 @@ impl Session {
         })
     }
 
+    /// What each GDS layer looks like and could be, next to what it is now.
+    pub fn identified(&self) -> Value {
+        let t = &self.scene.tech;
+        let rows: Vec<Value> = self
+            .guesses
+            .iter()
+            .map(|g| {
+                let now = t.lookup(g.key).map(|i| &t.layers[i]).filter(|l| l.kind != Kind::Marker).map(|l| &l.id);
+                let name = self.names.iter().find(|n| n.key == g.key).map(|n| n.label());
+                json!({"gds": key_name(g.key), "name": name, "assigned": now, "shapes": g.look, "guesses": g.picks})
+            })
+            .collect();
+        json!({"tech": t.name, "layers": rows, "notes": self.notes})
+    }
+
     /// The stack from bottom to top with the heights derived from process order.
     pub fn layers(&self) -> Vec<Value> {
         let sc = &self.scene;
@@ -265,9 +358,13 @@ impl Session {
                     "id": l.id, "name": l.name, "kind": l.kind, "gds": l.gds, "polygons": n,
                     "color": l.color, "visible": l.visible,
                 });
-                if l.kind.derived() || l.id == "pwell" {
+                if l.kind.derived() || l.id == "pwell" || l.formula.is_some() {
                     j["derived"] = json!(true);
                     j["present"] = json!(sc.solids.iter().enumerate().any(|(k, s)| s.layer == i && used >> k & 1 == 1));
+                }
+                if let Some(f) = &l.formula {
+                    j["formula"] = json!(f);
+                    j["place"] = json!(l.place);
                 }
                 if !l.kind.flat() {
                     j["thickness_um"] = json!(l.thickness);
@@ -346,7 +443,20 @@ impl Session {
         }
         let mut q = Q { sc: &self.scene, r: region, mask, limit, total: 0, out: vec![] };
         walk(&self.scene, &Everything(Some(region)), mask, 0.0, &mut q);
-        json!({"total": q.total, "returned": q.out.len(), "polygons": q.out})
+        // Placed blocks under the middle of the region, outermost first.
+        let (cx, cy) = region.center();
+        let k = self.scene.dbu();
+        let blocks: Vec<Value> = self
+            .scene
+            .blocks_at(cx, cy)
+            .iter()
+            .map(|b| {
+                let r = b.rect.scale(k);
+                let u = |v: f64| (v * 1e6).round() / 1e6;
+                json!({"cell": b.name, "index": b.index.map(|(c, r)| [c, r]), "bbox_um": [u(r.x0), u(r.y0), u(r.x1), u(r.y1)]})
+            })
+            .collect();
+        json!({"total": q.total, "returned": q.out.len(), "polygons": q.out, "blocks": blocks})
     }
 }
 
@@ -516,6 +626,137 @@ mod tests {
     }
 
     #[test]
+    fn explode_lifts_groups_in_order() {
+        use crate::tech::Lift;
+        let mut s = demo(4, 4);
+        let flat = s.scene.solids.clone();
+        let tech = s.scene.tech.clone();
+        let e = s.scene.extent();
+        let spread = e.w().max(e.h()) * s.scene.dbu();
+        s.scene.explode = 1.0;
+        s.scene.restack();
+        let order = tech.lifts(&flat);
+        assert_eq!(&order[..2], &[Lift::Wells, Lift::Devices], "wells, then transistors, then the back end");
+        let mut lift_of_group = std::collections::HashMap::new();
+        for (a, b) in flat.iter().zip(&s.scene.solids) {
+            let lift = b.z0 - a.z0;
+            let id = &tech.layers[a.layer].id;
+            if matches!(tech.layers[a.layer].kind, crate::tech::Kind::Contact | crate::tech::Kind::Via) {
+                // Connectors stretch: they rise at least as far at the top as at the foot.
+                assert!(b.z1 - a.z1 >= lift - 1e-9 && b.z1 > b.z0, "{id} spans the gap");
+                continue;
+            }
+            assert!((b.z1 - a.z1 - lift).abs() < 1e-9 && (b.slope_from - a.slope_from - lift).abs() < 1e-9, "{id} keeps its shape");
+            match tech.lift(a.layer) {
+                None => assert_eq!(lift, 0.0, "{id} stays"),
+                Some(g) => {
+                    // Every body of a group rises by the same amount: devices stay whole.
+                    let first = *lift_of_group.entry(g).or_insert(lift);
+                    assert!((first - lift).abs() < 1e-9, "{id} moves with its group");
+                }
+            }
+        }
+        let rise: Vec<f64> = order.iter().map(|g| lift_of_group[g]).collect();
+        assert!(rise.windows(2).all(|w| w[1] > w[0]), "each group above the last");
+        assert!((rise.last().unwrap() - spread).abs() < 1e-9);
+        // Poly and source/drain are one group.
+        assert_eq!(tech.lift(tech.index("poly").unwrap()), tech.lift(tech.index("n_sd").unwrap()));
+        // A via joins the metals below and above, as they have risen.
+        let top = |id: &str| s.scene.solids.iter().filter(|q| tech.layers[q.layer].id == id && q.z1 > q.z0).map(|q| q.z1).fold(f64::MIN, f64::max);
+        let bottom = |id: &str| s.scene.solids.iter().filter(|q| tech.layers[q.layer].id == id && q.z1 > q.z0).map(|q| q.z0).fold(f64::MAX, f64::min);
+        assert!((bottom("via1") - top("met1")).abs() < 1e-6 && (top("via1") - bottom("met2")).abs() < 1e-6, "via1 spans met1 to met2");
+        let planes = s.scene.layer_planes(u64::MAX);
+        assert!(planes.iter().all(|p| !matches!(p.lift, Lift::Layer(l) if matches!(tech.layers[l].kind, crate::tech::Kind::Contact | crate::tech::Kind::Via))), "connectors get no plane");
+        assert_eq!(planes[0].short, "wells");
+        assert_eq!(planes[1].short, "devices");
+        s.scene.explode = 0.0;
+        s.scene.restack();
+        assert!(flat.iter().zip(&s.scene.solids).all(|(a, b)| a.z0 == b.z0 && a.z1 == b.z1));
+    }
+
+    #[test]
+    fn die_shots_render_in_every_format() {
+        use crate::shot::{gif, html, render, Shot, ShotOpts};
+        let s = demo(4, 4);
+        let shot = Shot::build(&s.scene, 256);
+        assert!(shot.w.max(shot.h) >= 250 && shot.w.min(shot.h) >= 8);
+        assert!(!shot.layers.is_empty() && shot.layers[0].metal, "top reflector is a metal");
+        // Every texel's visible shares add up to at most one.
+        for t in shot.vis.chunks(shot.channels) {
+            assert!(t.iter().map(|&v| v as u32).sum::<u32>() <= 255 + shot.layers.len() as u32);
+        }
+        let o = ShotOpts { width: 96, height: 72, aa: 1, ..Default::default() };
+        let img = render(&shot, &o);
+        // The die fills the middle of the frame and is not black; the corners show backdrop.
+        let c = img.px[36 * 96 + 48];
+        assert!(c.iter().map(|&v| v as u32).sum::<u32>() > 60, "die is lit: {c:?}");
+        let back = render(&shot, &ShotOpts { turn: 180.0, ..o.clone() });
+        assert_ne!(img.px, back.px, "the back looks different");
+        let g = gif(&shot, &ShotOpts { width: 48, height: 48, ..o.clone() }, 4, 1.0).unwrap();
+        assert_eq!(&g[..6], b"GIF89a");
+        let page = html(&shot, &s.scene, &o).unwrap();
+        assert!(page.contains("data:image/png;base64,") && !page.contains("{{"));
+    }
+
+    #[test]
+    fn view3d_draws_exploded_planes() {
+        use crate::cpu3d::{default_camera, render, Opts3d};
+        let mut s = demo(4, 4);
+        let shot = |s: &Session| {
+            let sc = &s.scene;
+            let o = Opts3d {
+                width: 320,
+                height: 240,
+                camera: default_camera(sc, u64::MAX, None, 30.0, 35.0, 1.0, 320.0 / 240.0),
+                background: [0, 0, 0],
+                mask: u64::MAX,
+                min_px: 3.0,
+                aa: 1,
+                substrate: false,
+                translucent: false,
+                region: None,
+                cut: None,
+            };
+            render(sc, &o)
+        };
+        s.scene.explode = 0.6;
+        s.scene.restack();
+        assert!(s.scene.layer_planes(u64::MAX).len() >= 3);
+        let img = shot(&s);
+        // The sheets tint the black backdrop with their slate grey; nothing else is grey there.
+        let grey = img.px.iter().filter(|p| p[0] > 4 && p[0] < 60 && p[0].abs_diff(p[2]) < 12 && p[1].abs_diff(p[2]) < 12).count();
+        assert!(grey > 320 * 240 / 20, "planes drawn ({grey} grey pixels)");
+    }
+
+    #[test]
+    fn die_has_a_back_side() {
+        let mut s = demo(4, 4);
+        let all = u64::MAX;
+        let lo = s.scene.z_range(all).0;
+        assert_eq!(s.scene.tech.die_thickness, crate::tech::die());
+        // By default the die is a thin slab: a share of the layout size, under the wells.
+        assert!(!s.scene.tech.die_to_scale);
+        let e = s.scene.extent();
+        let thin = (crate::scene::THIN_DIE * e.w().max(e.h()) * s.scene.dbu()).max(1.0).min(crate::tech::die());
+        assert!(thin < crate::tech::die());
+        assert!((s.scene.die_bottom(all, 1.0) - (lo - (thin + lo).max(0.0))).abs() < 1e-9);
+        s.scene.tech.die_to_scale = true;
+        // The bulk below the wells is not exaggerated, so the die is thickness deep plus the
+        // exaggerated part above it.
+        assert!((s.scene.die_bottom(all, 1.0) + crate::tech::die()).abs() < 1e-9);
+        assert!((s.scene.die_bottom(all, 5.0) - (5.0 * lo - (crate::tech::die() + lo))).abs() < 1e-9);
+        s.set_thickness("die", 50.0).unwrap();
+        assert!((s.scene.die_bottom(all, 1.0) + 50.0).abs() < 1e-9);
+        s.set_thickness("Wafer", 725.0).unwrap();
+        assert_eq!(s.scene.tech.die_thickness, 725.0);
+        // Thinner than the wells: the silicon still reaches below them.
+        s.set_thickness("die", 0.1).unwrap();
+        assert_eq!(s.scene.die_bottom(all, 3.0), 3.0 * lo);
+        assert!(s.set_thickness("die", 0.0).is_err());
+        assert!(s.set_thickness("die", 5000.0).is_err());
+    }
+
+    #[test]
     fn remapping_extends_the_stack() {
         let mut s = demo(16, 16);
         s.set_thickness("M1", 0.5).unwrap();
@@ -560,7 +801,7 @@ mod tests {
         let s = demo(128, 128);
         let o = |min_px| Opts2d {
             width: 200, height: 200, region: None, background: [0; 3],
-            mask: s.mask(&["li".into()], &[], true).unwrap(), min_px, decorations: false,
+            mask: s.mask(&["li".into()], &[], true).unwrap(), min_px, decorations: false, pins: false,
         };
         let sum = |i: crate::image::Image| i.px.iter().map(|p| p[0] as f64).sum::<f64>();
         let (a, b) = (sum(render(&s.scene, &o(0.0))), sum(render(&s.scene, &o(3.0))));

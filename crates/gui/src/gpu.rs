@@ -32,6 +32,11 @@ fn depth_format(d: &wgpu::Device) -> wgpu::TextureFormat {
 const SAMPLES: u32 = 4;
 const PAGE_VERTS: u64 = 3 << 20;
 const PAGE_IDX: u64 = 8 << 20;
+/// Pages kept at most, 128 MB each. When they are full, all are dropped and what is in view
+/// is meshed again.
+const MAX_PAGES: usize = 48;
+/// Seconds between two such clean-ups. A view that needs more than all pages keeps boxes.
+const CLEANUP: f64 = 2.0;
 /// Polygons meshed per frame and pane before the rest is left for the next frame.
 const MESH_BUDGET: usize = 150_000;
 const TRI_BUDGET: usize = 40_000_000;
@@ -180,7 +185,16 @@ pub struct Gpu {
     /// Index of each cell's first chunk in `meshes`.
     first: Vec<usize>,
     meshes: Vec<Option<ChunkMesh>>,
+    max_pages: usize,
+    /// No page is left for a mesh that is in view.
+    full: bool,
+    cleaned: Instant,
 }
+
+/// Exploded view: colour of the layer planes, and how far they reach past the layout as a
+/// share of its size.
+pub const PLANE: [u8; 3] = [205, 212, 224];
+pub const PLANE_MARGIN: f64 = 0.04;
 
 /// Cut faces and the wafer. The first `back` vertices are silicon and isolation on the cut,
 /// then up to `opaque` the section itself, then everything translucent.
@@ -337,6 +351,29 @@ impl Gpu {
             pages: vec![],
             first: vec![],
             meshes: vec![],
+            max_pages: MAX_PAGES,
+            full: false,
+            cleaned: Instant::now(),
+        }
+    }
+
+    /// Drops all meshes; those in view are made again.
+    fn forget(&mut self) {
+        self.pages.clear();
+        self.meshes.iter_mut().for_each(|m| *m = None);
+        (self.full, self.cleaned) = (false, Instant::now());
+    }
+
+    /// After the graphics card reported an error, most likely that its memory is full: starts
+    /// again with at most half of the meshes.
+    pub fn recover(&mut self, panes: [&mut Pane; 2]) {
+        self.max_pages = (self.pages.len().min(self.max_pages) / 2).max(2);
+        self.forget();
+        for p in panes {
+            p.invalidate();
+            if let Some(t) = &mut p.target {
+                t.size = (0, 0);
+            }
         }
     }
 
@@ -379,9 +416,10 @@ impl Gpu {
     /// but not for thickness, colour or visibility.
     pub fn reset(&mut self, sc: &Scene) {
         self.pages.clear();
+        self.full = false;
         self.first.clear();
         let mut n = 0;
-        for c in &sc.cells {
+        for c in sc.cells.iter() {
             self.first.push(n);
             n += c.chunks.len();
         }
@@ -396,6 +434,10 @@ impl Gpu {
             let max = rs.device.limits().max_buffer_size;
             let (cv, ci) = (PAGE_VERTS.max(nv) * size_of::<GpuVertex>() as u64, PAGE_IDX.max(ni) * 4);
             if cv > max || ci > max {
+                return None;
+            }
+            if self.pages.len() >= self.max_pages {
+                self.full = true;
                 return None;
             }
             let mk = |size, usage| {
@@ -468,7 +510,11 @@ impl Gpu {
                 first_index: 0,
                 parts: vec![],
             };
-            self.meshes[slot] = Some(self.upload(rs, m).unwrap_or(empty));
+            let up = self.upload(rs, m);
+            if self.full {
+                break;
+            }
+            self.meshes[slot] = Some(up.unwrap_or(empty));
         }
         take < want.len()
     }
@@ -478,7 +524,7 @@ impl Gpu {
         let k = sc.dbu();
         let (hw, hh) = ((view.rect.w() * 0.5 * k) as f32, (view.rect.h() * 0.5 * k) as f32);
         let vp = Mat4::from_scale(Vec3::new(1.0 / hw, 1.0 / hh, 1.0));
-        let g = globals(sc, vp, Vec4::ZERO, Vec3::NEG_Z, 1.0);
+        let g = globals(sc, vp, Vec4::ZERO, Vec3::NEG_Z, 1.0, false);
         let key = format!("{view:?} {size:?} {mask:x} {} {:p}", sc.top, sc.lib);
         if let Some(id) = p.reuse(&g, key) {
             return id;
@@ -509,7 +555,7 @@ impl Gpu {
             clip = n.extend(w).as_vec4();
             plane = Some((n.x, n.y, -(n.x * a.0 + n.y * a.1)));
         }
-        let mut g = globals(sc, vp, clip, fwd, cam.z_scale as f32);
+        let mut g = globals(sc, vp, clip, fwd, cam.z_scale as f32, true);
         g.forward[3] = 1.0;
         g.eye = eye.extend(FADED).to_array();
         // Bodies that may show what lies behind them are drawn after the others.
@@ -522,15 +568,16 @@ impl Gpu {
                     glass |= 1 << i;
                 }
             }
-            if sc.tech.alpha(b.layer) < 1.0 {
+            if sc.alpha3(b.layer, sc.tech.translucent) < 1.0 {
                 glass |= 1 << i;
             }
         }
         let key = format!(
-            "{cam:?} {size:?} {mask:x} {} {:p} {} {:?} {} {:?}",
+            "{cam:?} {size:?} {mask:x} {} {:p} {} {} {:?} {} {:?}",
             sc.top,
             sc.lib,
             f.substrate,
+            sc.die_depth(),
             f.cut.map(|c| (c.0, c.1.slabs.len(), c.1.slabs.as_ptr())),
             f.trench,
             f.look
@@ -560,10 +607,9 @@ impl Gpu {
             }
         };
         let e = sc.extent().scale(sc.dbu());
-        let (lo, sti) = (sc.z_range(mask).0 * zs, -sc.tech.sti() * zs);
-        // The wafer is much thicker than the stack, so it fades out instead of ending.
-        let deep = lo - f.camera.distance * 0.35 - (sti - lo);
-        let mut fade: Option<([DVec3; 4], [u8; 3], DVec3)> = None;
+        let sti = -sc.tech.sti() * zs;
+        // Back side of the die.
+        let deep = sc.die_bottom(mask, zs);
         let mut back = 0;
         if let Some((_, s)) = f.cut {
             let d = DVec3::new(s.to[0] - s.from[0], s.to[1] - s.from[1], 0.0) / s.length.max(1e-12);
@@ -583,8 +629,7 @@ impl Gpu {
             if t1 > t0 {
                 if f.substrate {
                     let c = SILICON.map(|v| (v as f32 * 0.6) as u8);
-                    quad([at(t0, lo), at(t1, lo), at(t1, sti), at(t0, sti)], c, 255, n);
-                    fade = Some(([at(t0, deep), at(t1, deep), at(t1, lo), at(t0, lo)], c, n));
+                    quad([at(t0, deep), at(t1, deep), at(t1, sti), at(t0, sti)], c, 255, n);
                     back += 6;
                 }
                 if f.look.trench {
@@ -593,7 +638,7 @@ impl Gpu {
                 }
             }
             for b in &s.slabs {
-                let c = sc.tech.rgb(sc.solids[b.solid].layer);
+                let c = sc.rgb3(sc.solids[b.solid].layer);
                 // Well pieces overlap a little, or hairlines of background show between them.
                 let z0 = if matches!(sc.solids[b.solid].part, Part::Body) { b.z0 } else { b.z0 - 0.01 };
                 quad([at(b.t0, z0 * zs), at(b.t1, z0 * zs), at(b.t1_top, b.z1 * zs), at(b.t0_top, b.z1 * zs)], c, 255, n);
@@ -627,10 +672,11 @@ impl Gpu {
         if f.substrate {
             // The p-well covers the silicon and has the same sides, so leave those out:
             // coinciding surfaces flicker.
-            let well = sc.solids.iter().enumerate().find(|(i, s)| mask >> i & 1 == 1 && s.part == Part::Body && sc.tech.layers[s.layer].id == "pwell");
+            // Exploded, the wells have risen and the silicon shows its own top.
+            let well = sc.solids.iter().enumerate().find(|(i, s)| mask >> i & 1 == 1 && s.part == Part::Body && sc.tech.layers[s.layer].id == "pwell" && sc.explode <= 0.0);
             let top = well.map_or(sti, |(_, w)| w.z0 * zs);
-            wall(deep, lo, SILICON, 0, 105);
-            wall(lo, top, SILICON, 105, 105);
+            wall(deep, top, SILICON, 105, 105);
+            tops.push((deep, SILICON, 105));
             if well.is_none() {
                 tops.push((sti - 0.01 - f.camera.distance * 1e-4, SILICON, 105));
             }
@@ -643,8 +689,13 @@ impl Gpu {
         for (z, col, alpha) in tops {
             quad([DVec3::new(a, c, z), DVec3::new(b, c, z), DVec3::new(b, d, z), DVec3::new(a, d, z)], col, alpha, alpha, DVec3::Z);
         }
-        if let Some((q, c, n)) = fade {
-            quad(q, c, 0, 254, n);
+        // Exploded view: a faint sheet under each layer, a little larger than the layout,
+        // and a hair below the layer so that the two do not flicker.
+        let m = PLANE_MARGIN * (b - a).max(d - c);
+        for z in sc.layer_planes(mask).iter().map(|p| p.z) {
+            let z = z * zs - f.camera.distance * 2e-4;
+            let at = |x, y| DVec3::new(x, y, z);
+            quad([at(a - m, c - m), at(b + m, c - m), at(b + m, d + m), at(a - m, d + m)], PLANE, 16, 16, DVec3::Z);
         }
         Plains { v, back, opaque }
     }
@@ -652,6 +703,9 @@ impl Gpu {
     #[allow(clippy::too_many_arguments)]
     fn frame(&mut self, rs: &egui_wgpu::RenderState, p: &mut Pane, sc: &Scene, view: &impl View, mask: u64, size: (u32, u32), bg: [u8; 3], origin: (f64, f64), g: Globals, min_px: f64, plain: Option<(Plains, u64)>) -> egui::TextureId {
         let flat = plain.is_none();
+        if self.full && self.cleaned.elapsed().as_secs_f64() > CLEANUP {
+            self.forget();
+        }
         let mut col = Collect {
             sc,
             gpu_first: &self.first,
@@ -669,9 +723,9 @@ impl Gpu {
         walk(sc, view, mask, min_px * p.coarse * p.drawn, &mut col);
         let Collect { mut buckets, boxes, missing, .. } = col;
         let boxes = boxes.concat(); // ordered by solid
-        p.streaming = !missing.is_empty();
+        p.streaming = !missing.is_empty() && !self.full;
         p.pending = p.streaming || p.drawn > 1.0;
-        if !missing.is_empty() {
+        if p.streaming {
             self.stream_in(rs, sc, &missing);
         }
         // Pages are bound as few times as possible.
@@ -940,7 +994,8 @@ impl Pane {
     }
 }
 
-fn globals(sc: &Scene, vp: Mat4, clip: Vec4, fwd: Vec3, zs: f32) -> Globals {
+/// `three`: for the 3D view, where exploded contacts and vias are faint grey connectors.
+fn globals(sc: &Scene, vp: Mat4, clip: Vec4, fwd: Vec3, zs: f32, three: bool) -> Globals {
     let mut g = Globals {
         view_proj: vp.to_cols_array_2d(),
         clip: clip.to_array(),
@@ -951,11 +1006,11 @@ fn globals(sc: &Scene, vp: Mat4, clip: Vec4, fwd: Vec3, zs: f32) -> Globals {
     let dbu = sc.dbu() as f32;
     for (i, s) in sc.solids.iter().enumerate() {
         let l = &sc.tech.layers[s.layer];
-        let c = sc.tech.rgb(s.layer).map(|v| v as f32 / 255.0);
+        let c = if three { sc.rgb3(s.layer) } else { sc.tech.rgb(s.layer) }.map(|v| v as f32 / 255.0);
         let run = if dbu > 0.0 { s.run_um() as f32 / dbu } else { 0.0 };
         let tan = s.sidewall_deg.to_radians().tan() as f32;
         g.solids[i] = [
-            [c[0], c[1], c[2], sc.tech.alpha(s.layer)],
+            [c[0], c[1], c[2], if three { sc.alpha3(s.layer, sc.tech.translucent) } else { sc.tech.alpha(s.layer) }],
             [s.z0 as f32 * zs, s.z1 as f32 * zs, fill_alpha(l.kind) * l.opacity, 0.0],
             [s.slope_from as f32 * zs, run, tan, 0.0],
         ];

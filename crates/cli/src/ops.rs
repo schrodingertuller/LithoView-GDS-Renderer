@@ -7,7 +7,9 @@ use litho_core::cpu3d::{self, Opts3d};
 use litho_core::export::{write_model, Instancing, ModelOpts};
 use litho_core::html;
 use litho_core::section::{self, SectionOpts};
+use litho_core::scene::Scene;
 use litho_core::session::Session;
+use std::borrow::Cow;
 use litho_core::tech::parse_color;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -62,6 +64,20 @@ fn background(a: &Value) -> Result<[u8; 3]> {
         c => parse_color(c).ok_or_else(|| anyhow!("background must be dark, light or #rrggbb")),
     }
 }
+/// The scene with the layers above the silicon pulled apart, if `explode` asks for it.
+fn exploded<'a>(s: &'a Session, a: &Value) -> Result<Cow<'a, Scene>> {
+    match num(a, "explode")? {
+        Some(k) if !(0.0..=10.0).contains(&k) => bail!("explode must be between 0 and 10"),
+        Some(k) if k > 0.0 => {
+            let mut sc = s.scene.clone();
+            sc.explode = k;
+            sc.restack();
+            Ok(Cow::Owned(sc))
+        }
+        _ => Ok(Cow::Borrowed(&s.scene)),
+    }
+}
+
 fn z_scale(a: &Value) -> Result<Option<f64>> {
     match num(a, "z_scale")? {
         Some(z) if !(0.01..=1000.0).contains(&z) => bail!("z_scale must be between 0.01 and 1000"),
@@ -92,6 +108,7 @@ pub fn top(s: &Session, a: &Value) -> Result<Rendered> {
         mask,
         min_px: num(a, "detail_px")?.unwrap_or(2.0),
         decorations: !flag(a, "plain", false),
+        pins: flag(a, "pins", false),
     };
     let img = cpu2d::render(&s.scene, &o);
     let v = cpu2d::frame(&r, width, height, if region.is_some() { 0.0 } else { 0.04 });
@@ -148,11 +165,12 @@ pub fn view3d(s: &Session, a: &Value) -> Result<Rendered> {
     let region = s.region(arr::<4>(a, "region")?)?;
     let (width, height) = size(a, 1400, 900)?;
     let mask = s.mask(&strings(a, "layers"), &strings(a, "hide"), false)?;
-    let k = s.scene.dbu();
+    let sc = exploded(s, a)?;
+    let k = sc.dbu();
     let z = z_scale(a)?.unwrap_or(1.0);
     let el = num(a, "elevation")?.unwrap_or(35.0).clamp(-89.9, 89.9);
     let mut camera =
-        cpu3d::default_camera(&s.scene, mask, region, num(a, "azimuth")?.unwrap_or(30.0), el, z, width as f64 / height as f64);
+        cpu3d::default_camera(&sc, mask, region, num(a, "azimuth")?.unwrap_or(30.0), el, z, width as f64 / height as f64);
     if let Some(v) = num(a, "zoom")? {
         if v <= 0.0 {
             bail!("zoom must be positive");
@@ -178,7 +196,7 @@ pub fn view3d(s: &Session, a: &Value) -> Result<Rendered> {
     };
     let t = camera.target;
     Ok(Rendered {
-        bytes: cpu3d::render(&s.scene, &o).png()?,
+        bytes: cpu3d::render(&sc, &o).png()?,
         mime: "image/png",
         meta: json!({"view": "3d", "width": width, "height": height, "azimuth": camera.azimuth, "elevation": camera.elevation,
             "distance_um": camera.distance, "target_um": [t.x, t.y, t.z], "z_scale": z}),
@@ -201,7 +219,7 @@ pub fn export(s: &Session, a: &Value) -> Result<Value> {
         if region.is_some() {
             bail!("the HTML viewer always contains the whole cell; choose a smaller cell instead of a region");
         }
-        let mut sc = s.scene.clone();
+        let mut sc = exploded(s, a)?.into_owned();
         let mask = s.mask(&strings(a, "layers"), &strings(a, "hide"), false)?;
         for i in 0..sc.tech.layers.len() {
             sc.tech.layers[i].visible = sc.solids.iter().enumerate().any(|(k, b)| b.layer == i && mask >> k & 1 == 1);
@@ -225,7 +243,7 @@ pub fn export(s: &Session, a: &Value) -> Result<Value> {
         },
         max_triangles: num(a, "max_triangles")?.unwrap_or(20e6) as usize,
     };
-    let i = write_model(&s.scene, path, &o)?;
+    let i = write_model(&*exploded(s, a)?, path, &o)?;
     let mut v = serde_json::to_value(i)?;
     v["output"] = json!(out);
     Ok(v)
@@ -263,4 +281,61 @@ pub fn set_layers(s: &mut Session, a: &Value) -> Result<Value> {
         s.set_tech(t)?;
     }
     Ok(json!(s.layers()))
+}
+
+/// Pins and text labels of the viewed cell, in um.
+pub fn pins(s: &Session) -> Result<Value> {
+    let sc = &s.scene;
+    let k = sc.dbu();
+    let pins: Vec<Value> = sc
+        .pins()
+        .iter()
+        .map(|p| json!({"text": p.text, "at_um": [p.at.0 * k, p.at.1 * k], "layer": p.layer.map(|l| sc.tech.layers[l].id.clone()), "z_um": p.z}))
+        .collect();
+    Ok(json!({"cell": sc.lib.cells[sc.top].name, "pins": pins}))
+}
+
+/// Nets of the viewed cell: a summary of the named ones, or one net by `net` (name) or
+/// `at` (point in um), with the pins of placed cells it reaches.
+pub fn nets(s: &Session, a: &Value) -> Result<Value> {
+    let sc = &s.scene;
+    let list = sc.nets()?;
+    let k = sc.dbu();
+    let limit = num(a, "limit")?.unwrap_or(100.0) as usize;
+    let u = |v: f64| (v * k * 1e6).round() / 1e6;
+    let layers = |n: usize| list.layers(sc, n).iter().map(|&l| sc.tech.layers[l].id.clone()).collect::<Vec<_>>();
+    let brief = |n: usize| {
+        let net = &list.nets[n];
+        let b = net.bbox;
+        json!({"net": net.label(n), "aliases": net.aliases, "shapes": net.shapes.len(), "layers": layers(n),
+               "pins": net.pins.len(), "bbox_um": [u(b.x0), u(b.y0), u(b.x1), u(b.y1)]})
+    };
+    let one = |n: usize| {
+        let mut v = brief(n);
+        let pins = &list.nets[n].pins;
+        v["pins"] = json!(pins.iter().take(limit).map(|p| json!({"cell": p.cell, "pin": p.pin, "at_um": [u(p.at.0), u(p.at.1)]})).collect::<Vec<_>>());
+        v["pins_total"] = json!(pins.len());
+        v
+    };
+    if let Some(name) = a["net"].as_str() {
+        let n = list.find(name).ok_or_else(|| anyhow!("no net named {name}"))?;
+        return Ok(one(n));
+    }
+    if let Some([x, y]) = arr::<2>(a, "at")? {
+        let mask = s.mask(&strings(a, "layers"), &strings(a, "hide"), true)?;
+        let Some(i) = list.shape_at(sc, x / k, y / k, None, mask) else {
+            return Ok(json!({"net": null, "note": "no conductor at this point"}));
+        };
+        let shape = &list.shapes[i];
+        let mut v = one(shape.net as usize);
+        v["layer"] = json!(sc.tech.layers[sc.solids[shape.solid as usize].layer].id);
+        v["cell"] = json!(sc.lib.cells[shape.cell as usize].name);
+        v["blocks"] = json!(sc.blocks_at(x / k, y / k).iter().map(|b| b.name.clone()).collect::<Vec<_>>());
+        return Ok(v);
+    }
+    let mut named: Vec<usize> = (0..list.nets.len()).filter(|&n| list.nets[n].name.is_some()).collect();
+    named.sort_by(|&a, &b| list.nets[a].name.cmp(&list.nets[b].name));
+    Ok(json!({"cell": sc.lib.cells[sc.top].name, "shapes": list.shapes.len(), "nets": list.nets.len(),
+              "named": named.iter().map(|&n| brief(n)).collect::<Vec<_>>(),
+              "unnamed": list.nets.len() - named.len()}))
 }

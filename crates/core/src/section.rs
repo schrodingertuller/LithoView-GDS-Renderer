@@ -442,8 +442,8 @@ pub fn layout(sc: &Scene, s: &Section, o: &SectionOpts) -> (Vec<Prim>, f64) {
             x2: x(b.t1_top),
             x3: x(b.t0_top),
             y1: y(b.z1),
-            fill: sc.tech.rgb(sc.solids[b.solid].layer),
-            alpha: l.opacity,
+            fill: sc.rgb3(sc.solids[b.solid].layer),
+            alpha: if sc.connector(sc.solids[b.solid].layer) { crate::scene::CONNECTOR_ALPHA } else { l.opacity },
             title: t,
         });
     }
@@ -560,6 +560,8 @@ mod tests {
             glass: None,
             sidewall_deg: angle,
             etch_depth_um: etch,
+            formula: None,
+            place: None,
         }
     }
 
@@ -575,6 +577,8 @@ mod tests {
             gate_oxide: 0.0,
             mim_dielectric: 0.04,
             substrate: 1.0,
+            die_thickness: crate::tech::die(),
+            die_to_scale: false,
             bare_active: None,
             translucent: false,
             layers,
@@ -705,6 +709,8 @@ mod tests {
             gate_oxide: 0.0,
             mim_dielectric: 0.04,
             substrate: 1.0,
+            die_thickness: crate::tech::die(),
+            die_to_scale: false,
             bare_active: None,
             translucent: false,
             layers: vec![layer("met1", 0.2, "1/0", 80.0, None)],

@@ -10,7 +10,7 @@ use std::io::{BufRead, Write};
 
 const VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
-const INSTRUCTIONS: &str = "Process-aware GDSII viewer. Call open_layout first. All coordinates are micrometres in layout space; z = 0 is the silicon surface. Layers have generic ids (nwell, poly, contact, li, met1, via1, met2, ...) and any common alias works (M1, MET1, OD, GatPoly). Active and implant layers are masks: the silicon is shown as regions computed from them (n_sd, p_sd, n_tap, p_tap, n_channel, p_channel, gate_oxide, pwell). For a process that is not built in, pass its Virtuoso layer map as `layermap`. Start with view_top, zoom with `region`, then use view_section or view_3d to see the vertical structure. Use query_region or view_section with data=true for exact numbers instead of reading them off a picture.";
+const INSTRUCTIONS: &str = "Process-aware GDSII viewer. Call open_layout first. All coordinates are micrometres in layout space; z = 0 is the silicon surface. Layers have generic ids (nwell, poly, contact, li, met1, via1, met2, ...) and any common alias works (M1, MET1, OD, GatPoly). Active and implant layers are masks: the silicon is shown as regions computed from them (n_sd, p_sd, n_tap, p_tap, n_channel, p_channel, gate_oxide, pwell). For a process that is not built in, pass its Virtuoso layer map as `layermap`; without one, layers are identified from their shapes, so check identify_layers. Start with view_top, zoom with `region`, then use view_section or view_3d to see the vertical structure. Use query_region or view_section with data=true for exact numbers instead of reading them off a picture.";
 
 fn tools() -> Value {
     let layers = json!({"type": "array", "items": {"type": "string"}, "description": "Show only these layers (ids, aliases, or patterns like met*)"});
@@ -38,24 +38,28 @@ fn tools() -> Value {
         tool("list_cells", "Cells with size and polygon counts, largest first.",
             json!({"filter": string("Case-insensitive substring"), "limit": int("Default 50")}), json!([]), true),
         tool("select_cell", "Make another cell the top of all views.", json!({"cell": string("Cell name")}), json!(["cell"]), false),
-        tool("set_layers", "Change layer thickness (um), visibility, colour, opacity or GDS assignment. Heights are recomputed from the process order, so layers can never be stacked wrongly. Returns the stack.",
+        tool("identify_layers", "What each GDS layer is, going by its shapes: the best guess first, with how sure it is (low, medium, high) and why, next to what it is assigned to now. Correct an assignment with set_layers `map`.", json!({}), json!([]), true),
+        tool("set_layers", "Change layer thickness (um; \"die\" sets the die thickness), visibility, colour, opacity or GDS assignment. Heights are recomputed from the process order, so layers can never be stacked wrongly. Returns the stack.",
             json!({"thickness": {"type": "object", "description": "{\"met1\": 0.5}"}, "visible": {"type": "object", "description": "{\"poly\": false}"},
                 "color": {"type": "object", "description": "{\"met1\": \"#3366ff\"}"}, "opacity": {"type": "object", "description": "0 to 1, used by translucent views: {\"met1\": 0.2}"}, "map": {"type": "object", "description": "{\"68/20\": \"met1\"}"}}), json!([]), false),
         tool("view_top", "Top view (2D) as an image. Returns the exact window so pixels can be converted to um.",
-            json!({"region": region, "layers": layers, "hide": hide, "width": int("Pixels"), "height": int("Pixels"), "background": bg}), json!([]), true),
+            json!({"region": region, "layers": layers, "hide": hide, "width": int("Pixels"), "height": int("Pixels"), "background": bg, "pins": boolean("Draw the pins and text labels of the cell")}), json!([]), true),
+        tool("list_pins", "Pins and text labels of the current cell (not of the cells placed in it), with position, layer and height.", json!({}), json!([]), true),
         tool("view_section", "Vertical cross section along a line, as an image and optionally exact slab data.",
             json!({"line": line, "layers": layers, "hide": hide, "z_scale": number("Vertical exaggeration; default fills the image"),
                 "data": boolean("Also return every slab with layer, t0, t1, z0, z1 (um)"), "limit": int("Maximum slabs returned, default 2000"),
                 "width": int("Pixels"), "height": int("Pixels"), "background": bg}), json!([]), true),
         tool("view_3d", "Perspective 3D image of the layer stack. A region is cut out cleanly; `cut` removes everything right of a line and shows the cut face.",
             json!({"region": region, "cut": line, "azimuth": number("Degrees; 0 looks along +y"), "elevation": number("Degrees above the wafer"),
-                "zoom": number("1 fits the region"), "z_scale": number("Vertical exaggeration"), "substrate": boolean("Translucent silicon, default true"), "translucent": boolean("See through wires and vias to the devices below; opacities come from set_layers"),
+                "zoom": number("1 fits the region"), "z_scale": number("Vertical exaggeration"), "explode": number("Pull the layers above the silicon apart; 1 spreads them over a height equal to the width of the layout"), "substrate": boolean("Translucent silicon, default true"), "translucent": boolean("See through wires and vias to the devices below; opacities come from set_layers"),
                 "layers": layers, "hide": hide, "width": int("Pixels"), "height": int("Pixels"), "background": bg}), json!([]), true),
-        tool("query_region", "Polygons touching a region, with layer, source cell, z range and points in um.",
+        tool("list_nets", "Connectivity of the current cell. Without arguments: the nets named by its labels, with layers, size and how many pins of placed cells they reach. With `net` (a label or netN) or `at` ([x, y] um): that one net, with the pins it reaches; `at` also gives the layer, source cell and blocks there.",
+            json!({"net": string("Net name"), "at": {"type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 2, "description": "x,y in um"}, "layers": layers, "hide": hide, "limit": int("Most pins listed, default 100")}), json!([]), true),
+        tool("query_region", "Polygons touching a region, with layer, source cell, z range and points in um, and the placed blocks (cell instances) under its centre, outermost first.",
             json!({"region": region, "layers": layers, "hide": hide, "limit": int("Default 200")}), json!(["region"]), true),
         tool("export_model", "Write a file: .glb, .obj, .stl (3D model) or .html (interactive three.js viewer).",
             json!({"output": string("Output path; the extension selects the format"), "region": region, "layers": layers, "hide": hide,
-                "z_scale": number("Vertical exaggeration"), "substrate": boolean("Include the silicon block"), "translucent": boolean("Start the .html viewer in translucent mode"),
+                "z_scale": number("Vertical exaggeration"), "explode": number("Pull the layers above the silicon apart; 1 spreads them over a height equal to the width of the layout"), "substrate": boolean("Include the silicon block"), "translucent": boolean("Start the .html viewer in translucent mode"),
                 "instancing": {"type": "string", "enum": ["auto", "shared", "merged"]}}), json!(["output"]), false),
     ])
 }
@@ -89,11 +93,14 @@ fn call(state: &mut Option<Session>, name: &str, a: &Value) -> Result<Vec<Value>
             s.set_cell(a["cell"].as_str().ok_or_else(|| anyhow!("cell is required"))?)?;
             vec![text(&s.info())]
         }
+        "identify_layers" => vec![text(&s.identified())],
         "set_layers" => vec![text(&ops::set_layers(s, a)?)],
         "view_top" => image(ops::top(s, a)?),
+        "list_pins" => vec![text(&ops::pins(s)?)],
         "view_section" => image(ops::cut(s, a, false)?),
         "view_3d" => image(ops::view3d(s, a)?),
         "query_region" => vec![text(&ops::query(s, a)?)],
+        "list_nets" => vec![text(&ops::nets(s, a)?)],
         "export_model" => vec![text(&ops::export(s, a)?)],
         _ => bail!("unknown tool {name}"),
     })
@@ -173,7 +180,7 @@ mod tests {
                 "set_layers" => json!({"thickness": {"M1": 0.5}, "visible": {"poly": true}, "opacity": {"M1": 0.2}, "map": {"68/20": "Metal1"}}),
                 "query_region" => json!({"region": [0, 0, 2, 2]}),
                 "view_section" => json!({"data": true, "width": 300, "height": 200}),
-                "view_top" => json!({"width": 200, "height": 150}),
+                "view_top" => json!({"width": 200, "height": 150, "pins": true}),
                 "view_3d" => json!({"width": 200, "height": 150, "translucent": true}),
                 _ => json!({}),
             };

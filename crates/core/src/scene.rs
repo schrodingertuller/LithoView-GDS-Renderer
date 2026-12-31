@@ -6,10 +6,11 @@
 
 use crate::gds::Library;
 use crate::geom::{point_in_poly, Pt, Rect, Xf};
-use crate::devices::{derive, Doping, CODES, DERIVED};
+use crate::devices::{derive, Doping, CODES, DERIVED, Effort, FULL};
 use crate::tech::{Kind, Part as Role, Solid, Tech, MAX_SOLIDS};
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 
 /// Polygons per chunk: the unit of culling, meshing and GPU upload.
@@ -92,12 +93,37 @@ pub struct SCell {
     pub cov: Vec<Cov>,
 }
 
+/// Depth of the silicon below the surface when the die is not drawn to scale, as a share
+/// of the layout size.
+pub const THIN_DIE: f64 = 0.04;
+
+/// Exploded view: colour and opacity of contacts and vias, which become thin connectors
+/// between the layers they join. Faint, so that the metals lead.
+pub const CONNECTOR: [u8; 3] = [154, 163, 173];
+pub const CONNECTOR_ALPHA: f32 = 0.35;
+
+/// Exploded view: the plane under one rising group of layers.
+#[derive(Clone, Debug)]
+pub struct Plane {
+    pub lift: crate::tech::Lift,
+    pub name: String,
+    /// Layer id or a short word, for narrow spaces.
+    pub short: String,
+    /// Height of its bottom, um.
+    pub z: f64,
+}
+
 #[derive(Clone)]
 pub struct Scene {
     pub lib: Arc<Library>,
     pub tech: Tech,
     pub solids: Vec<Solid>,
-    pub cells: Vec<SCell>,
+    /// Exploded view: spread of the layers above the silicon as a share of the layout's
+    /// larger side; 1 spreads them over that height. 0 is the real stack. Takes effect on
+    /// [`restack`](Scene::restack).
+    pub explode: f64,
+    /// Shared, so that copies for background work cost no memory.
+    pub cells: Arc<Vec<SCell>>,
     pub top: usize,
     /// Bodies that are cuts (contacts and vias).
     pub cuts: u64,
@@ -110,8 +136,18 @@ impl Scene {
     /// Derives the device regions below `top` and prepares the result for rendering.
     /// `lib` is the file as drawn; the scene holds its own version of the hierarchy.
     pub fn build(lib: &Library, tech: Tech, top: usize) -> Scene {
-        let (lib, notes) = derive(lib, &tech, top);
+        Scene::build_until(lib, tech, top, &AtomicBool::new(false), FULL, None).expect("not stopped")
+    }
+
+    /// [`Scene::build`] that gives up soon after `stop` is set, and that leaves out device
+    /// regions if they take more than `max`. `frame`: see [`derive`].
+    pub fn build_until(lib: &Library, tech: Tech, top: usize, stop: &AtomicBool, max: Effort, frame: Option<Rect>) -> Option<Scene> {
+        let (mut lib, mut notes) = derive(lib, &tech, top, stop, max, frame);
+        if stop.load(Relaxed) {
+            return None;
+        }
         let top = lib.tops[0];
+        notes.extend(crate::custom::evaluate(&mut lib, &tech, top));
         let lib = Arc::new(lib);
         let has = |id: &str| lib.layer_counts().keys().any(|k| tech.lookup(*k).is_some_and(|l| tech.layers[l].id == id));
         let doping = Doping::of(&tech, has("nimplant"), has("pimplant"));
@@ -172,12 +208,14 @@ impl Scene {
             sc.insts = insts;
             sc.nodes = nodes;
         }
-        Scene { lib, tech, solids, cells, top, cuts, doping, notes }
+        Some(Scene { lib, tech, solids, explode: 0.0, cells: Arc::new(cells), top, cuts, doping, notes })
     }
 
     /// Applies new thicknesses. Geometry is stored without heights, so this is instant.
     pub fn restack(&mut self) {
-        self.solids = self.tech.solids();
+        let e = self.extent();
+        let spread = self.explode * e.w().max(e.h()) * self.dbu();
+        self.solids = self.tech.explode(self.tech.solids(), spread);
     }
 
     /// Bit mask of the solids whose layers are visible. `flat` includes 2D-only markers.
@@ -214,6 +252,74 @@ impl Scene {
             }
         }
         (lo - self.tech.substrate, hi)
+    }
+    /// Exploded view: is this layer drawn as faint connectors (contacts and vias)?
+    pub fn connector(&self, layer: usize) -> bool {
+        self.explode.is_finite() && self.explode > 0.0 && matches!(self.tech.layers[layer].kind, crate::tech::Kind::Contact | crate::tech::Kind::Via)
+    }
+    /// Colour of a layer in 3D views and sections: connectors are grey when exploded.
+    pub fn rgb3(&self, layer: usize) -> [u8; 3] {
+        if self.connector(layer) {
+            CONNECTOR
+        } else {
+            self.tech.rgb(layer)
+        }
+    }
+    /// Opacity of a layer in 3D views: connectors are faint when exploded.
+    pub fn alpha3(&self, layer: usize, translucent: bool) -> f32 {
+        if self.connector(layer) {
+            CONNECTOR_ALPHA
+        } else {
+            self.tech.alpha_in(layer, translucent)
+        }
+    }
+
+    /// Exploded view: one plane per rising group, at the bottom of its bodies, in um and
+    /// from the bottom up, for groups with solids in `mask`. Empty when not exploded.
+    pub fn layer_planes(&self, mask: u64) -> Vec<Plane> {
+        use crate::tech::Lift;
+        if !self.explode.is_finite() || self.explode <= 0.0 {
+            return vec![];
+        }
+        // Only layers that the open cell uses.
+        let mask = mask & self.top_cell().mask;
+        let mut out: Vec<Plane> = vec![];
+        for (i, s) in self.solids.iter().enumerate() {
+            let Some(g) = self.tech.lift(s.layer) else { continue };
+            if mask >> i & 1 == 0 || s.z1 <= s.z0 {
+                continue;
+            }
+            match out.iter_mut().find(|p| p.lift == g) {
+                Some(p) => p.z = p.z.min(s.z0),
+                None => {
+                    let (name, short) = match g {
+                        Lift::Wells => ("Wells".to_string(), "wells".to_string()),
+                        Lift::Devices => ("Transistors (poly, diffusion, taps)".to_string(), "devices".to_string()),
+                        Lift::Layer(l) => (self.tech.layers[l].name.clone(), self.tech.layers[l].id.clone()),
+                    };
+                    out.push(Plane { lift: g, name, short, z: s.z0 });
+                }
+            }
+        }
+        out.sort_by(|a, b| a.z.total_cmp(&b.z));
+        out
+    }
+    /// Height of the back of the die in view units. Silicon down to the bottom of
+    /// `z_range` follows the vertical exaggeration; the bulk below it is drawn true to size,
+    /// so a thick die does not dwarf an exaggerated stack. Never above `z_range`.
+    pub fn die_bottom(&self, mask: u64, z_scale: f64) -> f64 {
+        let lo = self.z_range(mask).0;
+        lo * z_scale - (self.die_depth() + lo).max(0.0)
+    }
+    /// Silicon drawn from the surface down, um: the die thickness when it is to scale,
+    /// otherwise a slab of [`THIN_DIE`] of the layout size, never more than the die.
+    pub fn die_depth(&self) -> f64 {
+        if self.tech.die_to_scale {
+            return self.tech.die_thickness;
+        }
+        let e = self.extent();
+        let size = e.w().max(e.h()) * self.dbu();
+        (THIN_DIE * size).max(1.0).min(self.tech.die_thickness)
     }
     pub fn dbu(&self) -> f64 {
         self.lib.dbu_um

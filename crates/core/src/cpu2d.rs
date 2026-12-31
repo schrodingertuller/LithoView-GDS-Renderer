@@ -22,6 +22,8 @@ pub struct Opts2d {
     /// Subtrees smaller than this many pixels become coverage boxes.
     pub min_px: f64,
     pub decorations: bool,
+    /// Draw the pins and text labels of the viewed cell.
+    pub pins: bool,
 }
 
 /// The dbu window that shows `region` centred in a `w` x `h` image.
@@ -41,10 +43,47 @@ pub fn render(sc: &Scene, o: &Opts2d) -> Image {
     img.px.par_chunks_mut(BAND * w).enumerate().for_each(|(b, rows)| {
         band(sc, o, &view, b * BAND, rows.len() / w, rows);
     });
+    if o.pins {
+        draw_pins(sc, o, &view, &mut img);
+    }
     if o.decorations {
         img.draw(&scale_bar(w as f64, h as f64, view.px_per_dbu / sc.dbu(), ink(o.background)));
     }
     img
+}
+
+/// Labels of visible layers: a dot in the layer's colour and the text on a dark backdrop.
+/// Labels that would overlap one already drawn are left out.
+fn draw_pins(sc: &Scene, o: &Opts2d, view: &View2, img: &mut Image) {
+    let k = if o.width.max(o.height) >= 1600 { 2usize } else { 1 };
+    let ch = 8.0 * k as f64;
+    let mut taken: Vec<Rect> = vec![];
+    for p in sc.pins() {
+        // Shown when a body of its layer is drawn (the mask counts solids, not layers).
+        let shown = |l: usize| sc.solids.iter().enumerate().any(|(i, s)| s.layer == l && o.mask >> i & 1 == 1);
+        if p.layer.is_some_and(|l| !shown(l)) {
+            continue;
+        }
+        let x = (p.at.0 - view.rect.x0) * view.px_per_dbu;
+        let y = (view.rect.y1 - p.at.1) * view.px_per_dbu;
+        if x < 0.0 || y < 0.0 || x >= o.width as f64 || y >= o.height as f64 {
+            continue;
+        }
+        let tw = p.text.chars().count() as f64 * ch + 6.0;
+        let mut r = Rect::new(x + 5.0, y - ch / 2.0 - 3.0, x + 5.0 + tw, y + ch / 2.0 + 3.0);
+        if r.x1 > o.width as f64 {
+            r = Rect::new(r.x0 - tw - 10.0, r.y0, r.x1 - tw - 10.0, r.y1);
+        }
+        if taken.iter().any(|t| t.overlaps(&r)) {
+            continue;
+        }
+        taken.push(r);
+        let c = p.layer.map_or([235, 235, 235], |l| sc.tech.rgb(l));
+        let d = 2.0 * k as f64;
+        img.fill(x - d, y - d, 2.0 * d, 2.0 * d, c, 1.0);
+        img.fill(r.x0, r.y0, r.w(), r.h(), [16, 18, 22], 0.8);
+        img.text(r.x0 + 3.0, r.y0 + 3.0, &p.text, [240, 240, 240], k);
+    }
 }
 
 pub fn scale_bar(w: f64, h: f64, px_per_um: f64, c: [u8; 3]) -> Vec<Prim> {
@@ -82,6 +121,36 @@ pub fn fill_alpha(k: Kind) -> f32 {
         Kind::Marker => 0.6,
         _ => 0.6,
     }
+}
+
+/// Exact area coverage (0 to 1) of the solids in `mask` over a `w` x `h` raster that shows
+/// `view.rect`, rows from the top. Overlapping shapes count once.
+pub fn coverage(sc: &Scene, view: &View2, w: usize, h: usize, mask: u64, min_px: f64) -> Vec<f32> {
+    const BAND: usize = 64;
+    let mut out = vec![0.0f32; w * h];
+    out.par_chunks_mut(BAND * w).enumerate().for_each(|(bi, rows)| {
+        let y0 = bi * BAND;
+        let n = rows.len() / w;
+        let hh = n + 2;
+        let k = view.px_per_dbu;
+        let to_px = Xf { a: k, b: 0.0, c: 0.0, d: -k, tx: -view.rect.x0 * k, ty: view.rect.y1 * k - (y0 as f64 - 1.0) };
+        let top = view.rect.y1 - (y0 as f64 - 1.0) / k;
+        let v = View2 { rect: Rect::new(view.rect.x0, top - hh as f64 / k, view.rect.x1, top), px_per_dbu: k };
+        let mut b = Band { sc, to_px, w, h: hh, acc: vec![0.0; (w + 2) * hh], mask, used: false };
+        walk(sc, &v, mask, min_px, &mut b);
+        if !b.used {
+            return;
+        }
+        let stride = w + 2;
+        for (y, row) in b.acc.chunks_exact_mut(stride).enumerate().skip(1).take(n) {
+            let mut acc = 0.0;
+            for (x, a) in row.iter().take(w).enumerate() {
+                acc += *a;
+                rows[(y - 1) * w + x] = if acc < 0.003 { 0.0 } else { acc.min(1.0) };
+            }
+        }
+    });
+    out
 }
 
 fn band(sc: &Scene, o: &Opts2d, view: &View2, y0: usize, n: usize, out: &mut [[u8; 3]]) {

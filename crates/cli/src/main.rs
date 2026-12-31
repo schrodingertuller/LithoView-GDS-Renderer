@@ -39,14 +39,21 @@ struct Source {
     /// Assign a GDS layer, e.g. --map 68/20=M1 (repeatable)
     #[arg(long, value_name = "L/D=NAME")]
     map: Vec<String>,
-    /// Override a thickness in um, e.g. --thickness met1=0.5 (repeatable)
+    /// Override a thickness in um, e.g. --thickness met1=0.5 or die=100 (repeatable)
     #[arg(long, value_name = "LAYER=UM")]
     thickness: Vec<String>,
+    /// Colours: pdk, klayout, okabe-ito, tol-muted, tol-vibrant or viridis (metals by height)
+    #[arg(long)]
+    palette: Option<String>,
+    /// Draw the silicon as thick as the die (300 um unless --thickness die=...). By default
+    /// it is a thin slab under the wells
+    #[arg(long)]
+    die_to_scale: bool,
 }
 
 impl Source {
     fn open(&self) -> Result<Session> {
-        let s = Session::open(
+        let mut s = Session::open(
             &self.file,
             &OpenOpts {
                 tech: self.tech.clone(),
@@ -56,6 +63,10 @@ impl Source {
                 cell: self.cell.clone(),
             },
         )?;
+        if let Some(p) = &self.palette {
+            litho_core::palette::apply(&mut s.scene.tech, p)?;
+        }
+        s.scene.tech.die_to_scale |= self.die_to_scale;
         for n in &s.notes {
             eprintln!("note: {n}");
         }
@@ -97,6 +108,11 @@ enum Cmd {
         #[command(flatten)]
         src: Source,
     },
+    /// Say what each GDS layer is, going by its shapes, with the next best guesses
+    Identify {
+        #[command(flatten)]
+        src: Source,
+    },
     /// List cells, largest first
     Cells {
         #[command(flatten)]
@@ -120,6 +136,9 @@ enum Cmd {
         /// Merge detail smaller than this many pixels
         #[arg(long)]
         detail_px: Option<f64>,
+        /// Draw the pins and text labels of the cell
+        #[arg(long)]
+        pins: bool,
     },
     /// Cross section as PNG, SVG or JSON
     Section {
@@ -158,14 +177,56 @@ enum Cmd {
         zoom: f64,
         #[arg(short, long, default_value_t = 1.0)]
         z_scale: f64,
+        /// Pull the layers above the silicon apart; 1 spreads them over a height equal to the width of the layout
+        #[arg(long, default_value_t = 0.0)]
+        explode: f64,
         #[arg(long)]
         no_substrate: bool,
         /// See through wires and vias to the devices below
-        #[arg(short, long)]
+        #[arg(long)]
         translucent: bool,
         /// Opacity of single layers in translucent views, such as met1=0.1,poly=0.8
         #[arg(long, value_delimiter = ',')]
         opacity: Vec<String>,
+    },
+    /// Realistic die shot with thin-film colours and diffraction: .png, a turning .gif, or an
+    /// interactive .html
+    Shot {
+        #[command(flatten)]
+        src: Source,
+        /// Output file: .png, .gif or .html
+        #[arg(short, long)]
+        output: PathBuf,
+        #[arg(short = 'W', long)]
+        width: Option<usize>,
+        #[arg(short = 'H', long)]
+        height: Option<usize>,
+        /// dark, light or #rrggbb
+        #[arg(short, long, default_value = "dark")]
+        background: String,
+        /// Turn of the die in its own plane, degrees
+        #[arg(long, allow_hyphen_values = true)]
+        spin: Option<f64>,
+        /// Tilt about the screen's horizontal axis, degrees: 0 faces the viewer, -90 lies flat
+        #[arg(long, allow_hyphen_values = true)]
+        tilt: Option<f64>,
+        /// Turn about the screen's vertical axis, degrees; 180 shows the back
+        #[arg(long, allow_hyphen_values = true)]
+        turn: Option<f64>,
+        #[arg(long, default_value_t = 1.0)]
+        zoom: f64,
+        /// Texels on the longer side of the material maps
+        #[arg(long, default_value_t = 2048)]
+        texture: usize,
+        /// Saturation of the film colours: 1 is physical, die shots are usually enhanced
+        #[arg(long, default_value_t = 1.8)]
+        vivid: f64,
+        /// GIF: number of frames for one turn
+        #[arg(long, default_value_t = 48)]
+        frames: usize,
+        /// GIF: seconds for one turn
+        #[arg(long, default_value_t = 4.0)]
+        seconds: f64,
     },
     /// Export .glb, .obj, .stl or an interactive .html
     Export {
@@ -179,6 +240,10 @@ enum Cmd {
         region: Option<String>,
         #[arg(short, long, default_value_t = 1.0)]
         z_scale: f64,
+        /// Pull the layers above the silicon apart; 1 spreads them over a height equal to the width of the layout.
+        /// In .html it is where the viewer's slider starts
+        #[arg(long, default_value_t = 0.0)]
+        explode: f64,
         /// Include the silicon block (models only)
         #[arg(long)]
         substrate: bool,
@@ -186,7 +251,7 @@ enum Cmd {
         #[arg(long, default_value = "auto")]
         instancing: String,
         /// See through wires and vias to the devices below (HTML only)
-        #[arg(short, long)]
+        #[arg(long)]
         translucent: bool,
         /// Opacity of single layers in translucent views, such as met1=0.1,poly=0.8
         #[arg(long, value_delimiter = ',')]
@@ -203,6 +268,22 @@ enum Cmd {
         #[arg(short, long, allow_hyphen_values = true)]
         region: String,
         #[arg(long, default_value_t = 200)]
+        limit: usize,
+    },
+    /// Nets of the cell: the named ones, or one net by name or point, with the pins it reaches
+    Nets {
+        #[command(flatten)]
+        src: Source,
+        #[command(flatten)]
+        sel: Select,
+        /// Net name (a label of the cell) or netN
+        #[arg(long)]
+        net: Option<String>,
+        /// Point x,y in um: the net of the topmost conductor there (of the selected layers)
+        #[arg(long, allow_hyphen_values = true)]
+        at: Option<String>,
+        /// Most pins to list
+        #[arg(long, default_value_t = 100)]
         limit: usize,
     },
     /// Show or check process stacks
@@ -300,6 +381,20 @@ fn run(cli: Cli) -> Result<()> {
                 print_info(&i);
             }
         }
+        Cmd::Identify { src } => {
+            let i = src.open()?.identified();
+            if cli.json {
+                println!("{i}");
+            } else {
+                println!("{:<10} {:<10} {:<10} {:<7} {:<22} reason", "gds", "assigned", "guess", "", "or");
+                for l in i["layers"].as_array().unwrap() {
+                    let id = |v: &Value| v.as_str().unwrap_or("-").to_string();
+                    let p = l["guesses"].as_array().unwrap();
+                    let other: Vec<String> = p[1..].iter().map(|p| id(&p["id"])).filter(|p| p != "-").collect();
+                    println!("{:<10} {:<10} {:<10} {:<7} {:<22} {}", id(&l["gds"]), id(&l["assigned"]), id(&p[0]["id"]), id(&p[0]["sure"]), other.join(" "), id(&p[0]["why"]));
+                }
+            }
+        }
         Cmd::Cells { src, filter, limit } => {
             let c = src.open()?.cells(&filter, limit);
             if cli.json {
@@ -313,11 +408,11 @@ fn run(cli: Cli) -> Result<()> {
                 println!("{} cells in total", c["total"]);
             }
         }
-        Cmd::Top { src, sel, pic, region: r, detail_px } => {
+        Cmd::Top { src, sel, pic, region: r, detail_px, pins } => {
             if ext(&pic.output) != "png" {
                 bail!("top views are written as .png");
             }
-            let a = args(&sel, Some(&pic), json!({"region": region(&r)?, "detail_px": detail_px}));
+            let a = args(&sel, Some(&pic), json!({"region": region(&r)?, "detail_px": detail_px, "pins": pins}));
             save(&pic, ops::top(&src.open()?, &a)?, t)?;
         }
         Cmd::Section { src, sel, pic, line, z_scale } => {
@@ -334,7 +429,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             save(&pic, r, t)?;
         }
-        Cmd::View3d { src, sel, pic, region: r, cut, azimuth, elevation, zoom, z_scale, no_substrate, translucent, opacity } => {
+        Cmd::View3d { src, sel, pic, region: r, cut, azimuth, elevation, zoom, z_scale, explode, no_substrate, translucent, opacity } => {
             if ext(&pic.output) != "png" {
                 bail!("3D views are written as .png; use `export` for models and HTML");
             }
@@ -342,15 +437,52 @@ fn run(cli: Cli) -> Result<()> {
                 &sel,
                 Some(&pic),
                 json!({"region": region(&r)?, "cut": region(&cut)?, "azimuth": azimuth, "elevation": elevation,
-                    "zoom": zoom, "z_scale": z_scale, "substrate": !no_substrate, "translucent": translucent}),
+                    "zoom": zoom, "z_scale": z_scale, "explode": explode, "substrate": !no_substrate, "translucent": translucent}),
             );
             save(&pic, ops::view3d(&with_opacity(src.open()?, &opacity)?, &a)?, t)?;
         }
-        Cmd::Export { src, sel, output, region: r, z_scale, substrate, instancing, max_triangles, translucent, opacity } => {
+        Cmd::Shot { src, output, width, height, background, spin, tilt, turn, zoom, texture, vivid, frames, seconds } => {
+            use litho_core::shot::{Shot, ShotOpts};
+            let e = ext(&output);
+            if !["png", "gif", "html"].contains(&e.as_str()) {
+                bail!("die shots are written as .png, .gif or .html");
+            }
+            if !(64..=8192).contains(&texture) {
+                bail!("--texture must be between 64 and 8192");
+            }
+            let s = src.open()?;
+            let shot = Shot::build(&s.scene, texture);
+            let gif = e == "gif";
+            let d = ShotOpts::default();
+            let o = ShotOpts {
+                width: width.unwrap_or(if gif { 560 } else { d.width }).clamp(16, 8192),
+                height: height.unwrap_or(if gif { 560 } else { d.height }).clamp(16, 8192),
+                spin: spin.unwrap_or(d.spin),
+                tilt: tilt.unwrap_or(d.tilt),
+                turn: turn.unwrap_or(d.turn),
+                background: match background.as_str() {
+                    "dark" => d.background,
+                    "light" => [236, 237, 241],
+                    c => litho_core::tech::parse_color(c).ok_or_else(|| anyhow::anyhow!("background must be dark, light or #rrggbb"))?,
+                },
+                aa: if gif { 2 } else { 3 },
+                zoom,
+                vivid,
+            };
+            let bytes = match e.as_str() {
+                "png" => litho_core::shot::render(&shot, &o).png()?,
+                "gif" => litho_core::shot::gif(&shot, &o, frames, seconds)?,
+                _ => litho_core::shot::html(&shot, &s.scene, &o)?.into_bytes(),
+            };
+            std::fs::write(&output, &bytes).with_context(|| format!("cannot write {}", output.display()))?;
+            println!("{}", json!({"output": output.display().to_string(), "bytes": bytes.len(), "texture": [shot.w, shot.h],
+                "layers": shot.layers.iter().map(|l| &l.name).collect::<Vec<_>>(), "ms": t.elapsed().as_millis()}));
+        }
+        Cmd::Export { src, sel, output, region: r, z_scale, explode, substrate, instancing, max_triangles, translucent, opacity } => {
             let a = args(
                 &sel,
                 None,
-                json!({"output": output, "region": region(&r)?, "z_scale": z_scale, "substrate": substrate,
+                json!({"output": output, "region": region(&r)?, "z_scale": z_scale, "explode": explode, "substrate": substrate,
                     "instancing": instancing, "max_triangles": max_triangles, "translucent": translucent}),
             );
             let mut v = ops::export(&with_opacity(src.open()?, &opacity)?, &a)?;
@@ -360,6 +492,18 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Query { src, sel, region: r, limit } => {
             let a = args(&sel, None, json!({"region": parse_region(&r)?, "limit": limit}));
             println!("{}", ops::query(&src.open()?, &a)?);
+        }
+        Cmd::Nets { src, sel, net, at, limit } => {
+            let at = match at {
+                Some(p) => {
+                    let v: Vec<f64> = p.split(',').map(|v| v.trim().parse()).collect::<Result<_, _>>().map_err(|_| anyhow::anyhow!("--at takes x,y"))?;
+                    anyhow::ensure!(v.len() == 2, "--at takes x,y");
+                    json!(v)
+                }
+                None => Value::Null,
+            };
+            let a = args(&sel, None, json!({"net": net, "at": at, "limit": limit}));
+            println!("{}", serde_json::to_string_pretty(&ops::nets(&src.open()?, &a)?)?);
         }
         Cmd::Tech { name: None } => println!("{}", builtin_names().join("\n")),
         Cmd::Tech { name: Some(n) } => println!("{}", serde_json::to_string_pretty(&Tech::load(&n)?)?),
@@ -429,4 +573,17 @@ fn bench(src: &Source) -> Result<()> {
     println!("{}", json!({"open_ms": open, "stored_polygons": s.lib.stored_polys(),
         "flattened_polygons": s.scene.lib.flat_counts()[s.scene.top], "views": views}));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cli;
+    use clap::CommandFactory;
+
+    /// Catches clashing option names, such as two options sharing a short flag,
+    /// which clap otherwise reports only when the command is run in a debug build.
+    #[test]
+    fn options_are_consistent() {
+        Cli::command().debug_assert();
+    }
 }

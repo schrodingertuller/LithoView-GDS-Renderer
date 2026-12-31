@@ -16,9 +16,50 @@ async function unpack(id, Type) {
 // ---------------------------------------------------------------- process stack
 // Same rules as Tech::solids in the Rust core: z always follows fabrication order.
 const tech = meta.tech, dbu = meta.dbu;
+let explode = meta.explode || 0; // spread of the layers above the silicon, as a share of the layout size
+let layoutSize = 0; // set once the layout is read; until then nothing is exploded
 let solids = [];
 function thick(kind) { return Math.max(...tech.layers.filter(l => l.kind === kind).map(l => l.thickness), -Infinity); }
+const flat = k => k === 'marker' || k === 'active' || k === 'implant'; // masks have no body
 function sti() { const t = thick('active'); return t > 0 ? t : 0.3; }
+// The group a layer rises with in the exploded view, or null where it stays.
+function liftOf(i) {
+  const k = tech.layers[i].kind;
+  if (k === 'well' || k === 'deep_well') return 'wells';
+  if (k === 'diffusion' || k === 'channel' || k === 'gate_oxide' || k === 'poly') return 'devices';
+  if (k === 'custom') {
+    const a = anchorOf(i);
+    if (a < 0) return null;
+    const g = liftOf(a);
+    return g === null || (g.startsWith('layer') && tech.layers[i].place.side !== 'level') ? 'layer' + i : g;
+  }
+  return ['metal', 'mim', 'pad'].includes(k) ? 'layer' + i : null;
+}
+// Added layers sit above, level with or below another layer, or the silicon (-1).
+function anchorOf(i) {
+  const p = tech.layers[i].place;
+  return p && p.of !== 'silicon' ? tech.layers.findIndex(l => l.id === p.of && !flat(l.kind)) : -1;
+}
+// Room that added layers need above and below a layer, as Tech::room does.
+function room(id, t, depth = 0) {
+  let up = 0, down = 0;
+  if (depth <= 32) for (const l of tech.layers) {
+    if (l.kind !== 'custom' || !l.place || l.place.of !== id) continue;
+    const [a, b] = room(l.id, l.thickness, depth + 1);
+    if (l.place.side === 'above') up = Math.max(up, l.thickness + a);
+    else if (l.place.side === 'level') { up = Math.max(up, l.thickness + a - t); down = Math.max(down, b); } else down = Math.max(down, l.thickness + b);
+  }
+  return [up, down];
+}
+// Exploded, contacts and vias are faint grey connectors between the layers they join.
+const isConnector = i => ['contact', 'via'].includes(tech.layers[i].kind);
+const connects = s => explode > 0 && isConnector(solids[s].layer);
+const CONNECTOR = '#9aa3ad', CONNECTOR_ALPHA = 0.35;
+const colorOf = s => connects(s) ? CONNECTOR : tech.layers[solids[s].layer].color;
+function lifts(list) {
+  const has = g => list.some(q => q.z1 > q.z0 && liftOf(q.layer) === g);
+  return [...['wells', 'devices'].filter(has), ...tech.layers.map((_, i) => 'layer' + i).filter(has)];
+}
 function stack() {
   const out = [], S = sti(), well = t => Math.max(t, S + 0.05);
   const wd = thick('well') > 0 ? well(thick('well')) : S;
@@ -27,15 +68,20 @@ function stack() {
   const junction = Math.min(or(thick('diffusion'), 0.1), S * 0.9), channel = Math.min(or(thick('channel'), 0.02), junction * 0.9);
   const oxide = or(thick('gate_oxide'), tech.gate_oxide);
   const ptop = oxide + (poly >= 0 ? tech.layers[poly].thickness : 0);
-  let z = ptop, floor = 0, mim = null;
+  let z = ptop, floor = 0, mim = null, below = null;
+  // Added layers make the dielectric they lie in thick enough to hold them.
+  const above = l => l ? room(l.id, l.thickness)[0] : 0;
+  const under = i => { const m = tech.layers.slice(i).find(l => l.kind === 'metal'); return m ? room(m.id, m.thickness)[1] : 0; };
+  const hold = (top, base, need) => need > 1e-9 ? Math.max(top, base + need + 0.05) : top;
+  const body = (l, i, z0, z1, part = false) => {
+    const h = Math.max(z1 - z0, 0);
+    let sh = l.etch_depth_um > 0 ? l.etch_depth_um : h;
+    if (!(sh > 0)) sh = h;
+    sh = Math.min(Math.max(sh, 0), h);
+    return { layer: i, z0, z1, part, sidewall: l.sidewall_deg || 0, slopeFrom: h > 0 ? z1 - sh : z0 };
+  };
   tech.layers.forEach((l, i) => {
-    const t = l.thickness, push = (z0, z1, part = false) => {
-      const h = Math.max(z1 - z0, 0);
-      let sh = l.etch_depth_um > 0 ? l.etch_depth_um : h;
-      if (!(sh > 0)) sh = h;
-      sh = Math.min(Math.max(sh, 0), h);
-      out.push({ layer: i, z0, z1, part, sidewall: l.sidewall_deg || 0, slopeFrom: h > 0 ? z1 - sh : z0 });
-    };
+    const t = l.thickness, push = (z0, z1, part) => out.push(body(l, i, z0, z1, part));
     switch (l.kind) {
       case 'well': {
         // Below the isolation, then up to the junctions and up to the channels.
@@ -47,21 +93,53 @@ function stack() {
       case 'channel': push(-channel, 0); break;
       case 'gate_oxide': push(0, oxide); break;
       case 'poly': push(oxide, oxide + t); break;
-      case 'contact': push(0, ptop + t); if (poly >= 0) push(ptop, ptop + t); z = ptop + t; break;
-      case 'metal': push(z, z + t); z += t; floor = z; mim = null; break;
-      case 'mim': push(z + tech.mim_dielectric, z + tech.mim_dielectric + t); mim = z + tech.mim_dielectric + t; break;
+      case 'contact': {
+        const d = under(i), top = hold(hold(ptop + t, ptop, above(tech.layers[poly]) + d), 0, room('silicon', 0)[0] + d);
+        push(0, top); if (poly >= 0) push(ptop, top); z = top; break;
+      }
+      case 'metal': push(z, z + t); z += t; floor = z; mim = null; below = l; break;
+      case 'mim': push(z + tech.mim_dielectric, z + tech.mim_dielectric + t); mim = [z + tech.mim_dielectric + t, l]; break;
       case 'via': {
-        const top = Math.max(z + t, mim === null ? 0 : mim + 0.05);
-        push(floor, top); if (mim !== null) push(mim, top); z = top; break;
+        const d = under(i);
+        let top = hold(Math.max(z + t, mim ? mim[0] + 0.05 : 0), floor, above(below) + d);
+        if (mim) top = hold(top, mim[0], above(mim[1]) + d);
+        push(floor, top); if (mim) push(mim[0], top); z = top; break;
       }
       case 'pad': push(z, z + t); break;
       default: push(0, 0);
     }
   });
+  // Added layers follow once every anchor has its height, anchors first.
+  const todo = tech.layers.map((_, i) => i).filter(i => tech.layers[i].kind === 'custom');
+  while (todo.length) {
+    const [i] = todo.splice(Math.max(todo.findIndex(i => !todo.includes(anchorOf(i))), 0), 1), l = tech.layers[i], t = l.thickness;
+    const q = out.find(q => q.layer === anchorOf(i)), z0 = q ? q.z0 : 0, z1 = q ? q.z1 : 0, side = l.place?.side;
+    const a = side === 'level' ? z0 : side === 'below' ? z0 - t : z1;
+    out[out.findIndex(q => q.layer === i)] = body(l, i, a, a + t);
+  }
+  // Exploded view: groups rise one gap above the last, as Tech::explode does: wells, then
+  // the transistors (poly, oxide, channels, diffusion, taps) in one piece, then the back end.
+  const spread = explode * layoutSize;
+  if (spread > 0) {
+    const order = lifts(out), gap = spread / Math.max(order.length, 1);
+    const rise = q => { const r = order.indexOf(liftOf(q.layer)); return r >= 0 ? gap * (r + 1) : 0; };
+    // What a connector joins follows from heights alone, as in Tech::explode.
+    const ends = out.filter(q => q.z1 > q.z0 && !isConnector(q.layer)).map(q => [q.z0, q.z1, rise(q)]);
+    for (const q of out) {
+      if (isConnector(q.layer)) {
+        let below = null, above = null;
+        for (const e of ends) {
+          if (e[1] <= q.z0 + 1e-6 && (!below || e[1] > below[1])) below = e;
+          if (e[0] >= q.z1 - 1e-6 && (!above || e[0] < above[0])) above = e;
+        }
+        const b = below ? below[2] : 0, a = above ? above[2] : b;
+        q.z0 += b; q.z1 += a; q.slopeFrom = q.z0;
+      } else { const d = rise(q); q.z0 += d; q.z1 += d; q.slopeFrom += d; }
+    }
+  }
   solids = out;
 }
 stack();
-const flat = k => k === 'marker' || k === 'active' || k === 'implant'; // masks have no body
 const shown = s => { const l = tech.layers[solids[s].layer]; return l.visible && !flat(l.kind); };
 const solidOf = id => solids.findIndex(s => tech.layers[s.layer].id === id);
 function zRange() {
@@ -104,6 +182,7 @@ const topCell = cells[meta.top], B = topCell.b;
 const usedSolids = topCell.cov.map(c => c.s);
 const cx = (B[0] + B[2]) / 2, cy = (B[1] + B[3]) / 2; // world origin, dbu
 const size = Math.max(B[2] - B[0], B[3] - B[1], 1) * dbu;
+layoutSize = size; stack();
 
 function inwardNormal(a, b) {
   const dx = b[0] - a[0], dy = b[1] - a[1], l = Math.hypot(dx, dy) || 1e-9;
@@ -220,7 +299,11 @@ scene.add(sun);
 const world = new THREE.Group(); // scaled in z for exaggeration
 scene.add(world);
 
-const deep = () => Math.max(size * 0.25, 4) * state.z;
+// Back side of the die. Silicon down to the bottom of zRange follows the Z exaggeration;
+// the bulk below it is drawn true to size, so a thick die does not dwarf the stack.
+// As Scene::die_depth: the whole die when to scale, else a thin slab of 4 % of the layout.
+const dieDepth = () => { const d = tech.die_thickness ?? 300; return tech.die_to_scale ? d : Math.min(d, Math.max(1, 0.04 * layoutSize)); };
+const dieBottom = () => { const lo = zRange()[0]; return lo * state.z - Math.max(0, dieDepth() + lo); };
 const state = { z: meta.zScale, substrate: true, trench: true, trenchGlass: 0.35, fade: true, panel: true,
   // Section line in dbu. Its middle starts in the middle of the layout.
   cut: { on: false, a: [B[0], (B[1] + B[3]) / 2 + 0.5], b: [B[2], (B[1] + B[3]) / 2 + 0.5] } };
@@ -272,19 +355,98 @@ function heights() {
 function seeThrough() {
   const z = camera.position.z;
   styles.forEach((y, s) => {
-    const a = alphaOf(tech.layers[solids[s].layer]), r = state.fade ? fadeRadius(s) : 0;
+    const a = connects(s) ? CONNECTOR_ALPHA : alphaOf(tech.layers[solids[s].layer]), r = state.fade ? fadeRadius(s) : 0;
+    const c = colorOf(s);
+    if (y.color !== c) { y.color = c; y.solid.color.set(c); y.glass.color.set(c); }
     const see = a < 1 || (r > 0 && z - solids[s].z1 * state.z < r);
     y.glass.opacity = a; y.fade.value = r;
     if (see !== y.see) { y.see = see; for (const p of y.pools) p.style(); }
   });
 }
 const cube = new THREE.BoxGeometry(1, 1, 1).translate(0.5, 0.5, 0.5);
-// The wafer fades out downwards, so there is no underside to look at.
 const plainMat = o => new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide, forceSinglePass: true, ...o });
 const subMat = plainMat({ transparent: true, depthWrite: false }), stiMat = new THREE.MeshBasicMaterial({ color: STI, transparent: true, depthWrite: false, side: THREE.DoubleSide, forceSinglePass: true });
 const substrate = new THREE.Mesh(new THREE.BufferGeometry(), subMat), trench = new THREE.Mesh(new THREE.BufferGeometry(), stiMat), trenchTop = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), stiMat);
 const capFade = new THREE.Mesh(new THREE.BufferGeometry(), plainMat({ transparent: true, depthWrite: false }));
 [substrate, trench, trenchTop, capFade].forEach((m, i) => { m.renderOrder = 10 + i; m.frustumCulled = false; scene.add(m); });
+// Exploded view: a faint sheet under each lifted layer, outlined and named at its right corner.
+const PLANE = '#cdd4e0', planeMat = new THREE.MeshBasicMaterial({ color: PLANE, transparent: true, opacity: 0.06, depthWrite: false, side: THREE.DoubleSide });
+const edgeMat = new THREE.LineBasicMaterial({ color: PLANE, transparent: true, opacity: 0.28, depthWrite: false });
+const planeGroup = new THREE.Group(), planeLabels = document.createElement('div');
+planeGroup.renderOrder = 20; world.add(planeGroup);
+planeLabels.id = 'planes'; document.body.append(planeLabels);
+let planeList = [];
+function layerPlanes() {
+  for (const c of [...planeGroup.children]) { c.geometry.dispose(); planeGroup.remove(c); }
+  planeLabels.replaceChildren();
+  planeList = [];
+  if (!(explode > 0)) return;
+  const lo = new Map(); // group -> [bottom, a layer of it]
+  for (const s of usedSolids) {
+    const q = solids[s], g = liftOf(q.layer);
+    if (!shown(s) || q.z1 <= q.z0 || !g) continue;
+    lo.set(g, [Math.min(lo.get(g)?.[0] ?? Infinity, q.z0), q.layer]);
+  }
+  const names = { wells: ['Wells', 'wells'], devices: ['Transistors (poly, diffusion, taps)', 'devices'] };
+  const m = 0.04 * size, x0 = (B[0] - cx) * dbu - m, y0 = (B[1] - cy) * dbu - m, x1 = (B[2] - cx) * dbu + m, y1 = (B[3] - cy) * dbu + m;
+  for (const [g, [z, layer]] of [...lo].sort((a, b) => b[1][0] - a[1][0])) {
+    const [full, short] = names[g] || [tech.layers[layer].name, tech.layers[layer].id];
+    const zz = z - 0.002 / state.z, corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(([x, y]) => new THREE.Vector3(x, y, zz));
+    const sheet = new THREE.Mesh(new THREE.BufferGeometry().setFromPoints([0, 1, 2, 0, 2, 3].map(i => corners[i])), planeMat);
+    const edge = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(corners), edgeMat);
+    for (const o of [sheet, edge]) { o.frustumCulled = false; o.renderOrder = 20; planeGroup.add(o); }
+    const label = document.createElement('span');
+    label.textContent = full;
+    planeLabels.append(label);
+    planeList.push({ corners, label, full, short });
+  }
+}
+// Names in one column right of the planes, each joined to its plane's right corner by a
+// leader line, so that they never sit on the layout. Short names when the full ones do not
+// fit; where two would collide the upper layer wins.
+const leaders = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+leaders.id = 'leaders'; document.body.append(leaders);
+function placeLabels() {
+  leaders.replaceChildren();
+  if (!planeList.length) return;
+  const v = new THREE.Vector3(), h = innerHeight, panel = $('panel');
+  // Stay clear of the side panel when it is open.
+  const box = panel && !panel.hidden && panel.offsetWidth ? panel.getBoundingClientRect() : null;
+  const w = box && box.left > innerWidth / 2 ? box.left : innerWidth, bottom = box && box.left <= innerWidth / 2 ? box.top : h;
+  const at = planeList.map(({ corners }) => {
+    let best = null;
+    for (const c of corners) {
+      v.copy(c); world.localToWorld(v); v.project(camera);
+      if (v.z > 1) return null;
+      const p = [(v.x + 1) / 2 * innerWidth, (1 - v.y) / 2 * h];
+      if (!best || p[0] > best[0]) best = p;
+    }
+    return best;
+  });
+  const seen = at.filter(Boolean);
+  if (!seen.length) { planeList.forEach(q => { q.label.hidden = true; }); return; }
+  let col = Math.max(...seen.map(p => p[0])) + 16;
+  const widest = () => Math.max(...planeList.map(q => q.label.offsetWidth));
+  planeList.forEach(q => { q.label.hidden = false; q.label.textContent = q.full; });
+  if (col + widest() > w - 8) {
+    planeList.forEach(q => { q.label.textContent = q.short; });
+    col = Math.min(col, w - 8 - widest());
+  }
+  const taken = [];
+  planeList.forEach(({ label }, i) => {
+    const p = at[i];
+    const ok = p && p[1] > 0 && p[1] < Math.min(h, bottom) && !taken.some(y => Math.abs(y - p[1]) < 15);
+    label.hidden = !ok;
+    if (!ok) return;
+    taken.push(p[1]);
+    label.style.transform = `translate(${col}px, ${p[1] - 8}px)`;
+    if (col - 4 > p[0] + 2) {
+      const l = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+      Object.entries({ x1: p[0] + 2, y1: p[1], x2: col - 4, y2: p[1] }).forEach(([k, x]) => l.setAttribute(k, x));
+      leaders.append(l);
+    }
+  });
+}
 // Silicon and section share one plane. Painting them in order without comparing their
 // depths is what keeps them from flickering: backdrop, section, then the backdrop's depth.
 const capBack = new THREE.Mesh(new THREE.BufferGeometry(), plainMat({ depthWrite: false }));
@@ -673,17 +835,14 @@ function section() {
     for (const k of [0, 1]) if (Math.abs(d[k]) > 1e-12) { const u = (B[k] - o[k]) / d[k], v = (B[k + 2] - o[k]) / d[k]; ta = Math.max(ta, Math.min(u, v)); tb = Math.min(tb, Math.max(u, v)); }
     const P = [], C = [], BP = [], BC = [], FP = [], FC = [];
     if (state.substrate && tb > ta) {
-      const [z0] = zRange();
       col.set('#4a4f59');
-      quad(BP, BC, ta, tb, z0, -sti());
-      quad(FP, [], ta, tb, z0 * state.z - deep(), z0 * state.z);
-      for (let i = 0; i < 6; i++) FC.push(col.r, col.g, col.b, i === 2 || i > 3 ? 1 : 0);
+      quad(BP, BC, ta, tb, dieBottom() / state.z, -sti());
     }
     if (state.trench && tb > ta) { col.set(STI); quad(BP, BC, ta, tb, -sti(), 0); }
     hits.forEach((h, s) => {
       const q = solids[s];
       if (q.z1 <= q.z0) return;
-      col.set(tech.layers[q.layer].color).multiplyScalar(0.92);
+      col.set(colorOf(s)).multiplyScalar(0.92);
       // Well pieces overlap a little, or hairlines show between them.
       const knee = q.slopeFrom ?? q.z0, sloped = Math.abs(q.sidewall || 0) > 1e-6 && q.z1 > knee + 1e-12;
       const z0 = q.part ? q.z0 - 0.01 : q.z0;
@@ -698,7 +857,7 @@ function section() {
     setGeometry(caps, P, C, 3); setGeometry(capFade, FP, FC, 4); setGeometry(capBack, BP, BC, 3);
     capDepth.geometry = capBack.geometry; capDepth.visible = capBack.visible;
   }
-  for (const m of [...styles.flatMap(y => [y.solid, y.glass, y.depth]), subMat, stiMat]) { if ((m.clippingPlanes?.length || 0) !== bodyClip.length) m.needsUpdate = true; m.clippingPlanes = bodyClip; }
+  for (const m of [...styles.flatMap(y => [y.solid, y.glass, y.depth]), subMat, stiMat, planeMat, edgeMat]) { if ((m.clippingPlanes?.length || 0) !== bodyClip.length) m.needsUpdate = true; m.clippingPlanes = bodyClip; }
 }
 
 // ---------------------------------------------------------------- camera
@@ -799,12 +958,28 @@ function anchor(x, y) {
   const eye = eyeOf(), t = -eye[2] / r[2];
   return add(eye, r, r[2] < -1e-6 && t > 0 ? Math.min(t, cam.d * 3) : cam.d);
 }
-function limit(jumped = false) {
+// Corners of the box that holds the layout.
+function bounds() {
   const [z0, z1] = zRange();
-  cam.t[0] = clamp(cam.t[0], (B[0] - cx) * dbu, (B[2] - cx) * dbu);
-  cam.t[1] = clamp(cam.t[1], (B[1] - cy) * dbu, (B[3] - cy) * dbu);
-  cam.t[2] = clamp(cam.t[2], (z0 + tech.substrate) * state.z, Math.max(z1, 0) * state.z);
+  return [[(B[0] - cx) * dbu, (B[1] - cy) * dbu, (z0 + tech.substrate) * state.z], [(B[2] - cx) * dbu, (B[3] - cy) * dbu, Math.max(z1, 0) * state.z]];
+}
+function limit(jumped = false) {
   cam.el = clamp(cam.el, state.cut.on ? 2 : 10, 89.9);
+  const [lo, hi] = bounds();
+  if (cam.t.some((v, i) => v < lo[i] || v > hi[i])) {
+    // Sliding the centre along the line of sight leaves the picture as it is. Only when
+    // that line misses the layout does the camera have to move.
+    const eye = eyeOf(), { f } = basis();
+    let from = 1e-3, to = Infinity;
+    for (let i = 0; i < 3; i++) {
+      if (Math.abs(f[i]) > 1e-12) {
+        const a = (lo[i] - eye[i]) / f[i], b = (hi[i] - eye[i]) / f[i];
+        from = Math.max(from, Math.min(a, b)); to = Math.min(to, Math.max(a, b));
+      } else if (eye[i] < lo[i] || eye[i] > hi[i]) to = -Infinity;
+    }
+    if (from <= to) { cam.d = clamp(cam.d, from, to); cam.t = add(eye, f, cam.d); }
+    cam.t = cam.t.map((v, i) => clamp(v, lo[i], hi[i]));
+  }
   if (clip.length && keepSide(jumped)) section();
   moved = draw = true; raised = false;
 }
@@ -820,21 +995,57 @@ function pan(held, dx, dy) {
   cam.t = add(add(cam.t, [-r[1], r[0], 0], dy * k / slope), r, -dx * k);
   limit();
 }
-function zoom(x, y, k) {
-  const p = anchor(x, y), eye = eyeOf(), [z0, z1] = zRange(), most = Math.max(size, (z1 - z0) * state.z) * 4 + 5;
+function zoom(x, y, k) { zoomTo(grip(x, y), k); }
+// The point a zoom at the cursor heads for. One turn of the wheel keeps it: what is under
+// the cursor can change from a wire to a layer far below it with every frame.
+function grip(x, y) {
+  settle(); limit();
+  // Beside the layout, its nearest part: heading for empty space would lose sight of it.
+  const r = rayAt(x, y), [lo, hi] = bounds();
+  return pick(r) || add(eyeOf(), r, cam.d).map((v, i) => clamp(v, lo[i], hi[i]));
+}
+function zoomTo(p, k) {
+  // Far enough to see the whole die, back side included.
+  const eye = eyeOf(), z1 = zRange()[1], most = Math.max(size, z1 * state.z - dieBottom()) * 4 + 5;
   const d = Math.max(Math.hypot(...add(p, eye, -1)), 1e-9);
   k = clamp(k * d, Math.min(0.3, d), Math.max(most, d * 0.9)) / d;
   cam.d = Math.max(cam.d * k, 1e-3);
   cam.t = add(add(p, add(eye, p, -1), k), basis().f, cam.d);
-  settle(); limit();
+  limit();
+}
+// Exploding keeps what stands on the visible part of the wafer in view, as Mover::follow_stack
+// does: the chip moves down as far as that takes, and away only when it no longer fits.
+let before = null; // view and heights before the layers were pulled apart, and the view that gave
+function followStack(was) {
+  const same = v => v.az === cam.az && v.el === cam.el && v.z === state.z && v.w === innerWidth && v.h === innerHeight && Math.hypot(...add(v.eye, eyeOf(), -1)) < 1e-6 * cam.d;
+  if (!before || !same(before.last)) before = { t: [...cam.t], d: cam.d, was };
+  cam.t = [...before.t]; cam.d = before.d;
+  const eye = eyeOf(), { r, u, f } = basis(), W = innerWidth / 2, H = innerHeight / 2, far = cam.d * 1e3;
+  const hits = [[-W, -H], [W, -H], [W, H], [-W, H]].map(q => {
+    const v = rayAt(...q), t = (cam.t[2] - eye[2]) / v[2];
+    return add(eye, v, v[2] < -1e-6 && t > 0 ? Math.min(t, far) : far);
+  });
+  const span = (i, a, b) => { const v = hits.map(p => p[i]), lo = Math.max(Math.min(...v), a), hi = Math.min(Math.max(...v), b); return lo <= hi ? [lo, hi] : [cam.t[i], cam.t[i]]; };
+  const xs = span(0, (B[0] - cx) * dbu, (B[2] - cx) * dbu), ys = span(1, (B[1] - cy) * dbu, (B[3] - cy) * dbu);
+  const beyond = (zs, side, t) => Math.max(...xs.flatMap(x => ys.flatMap(y => zs.map(z => { const v = add([x, y, z * state.z], eye, -1); return dot(v, side) - t * dot(v, f); }))));
+  const now = zRange(), need = (side, t) => beyond(now, side, t) - Math.max(beyond(before.was, side, t), 0);
+  const inset = px => tanHalf * Math.max(1 - px / H, 0.6), neg = v => v.map(q => -q);
+  const top = inset(44), bottom = inset(30), wide = tanHalf * W / H * 0.94;
+  const a = need(u, top), b = need(neg(u), bottom), c = need(r, wide), d = need(neg(r), wide);
+  const back = Math.max((a + b) / (top + bottom), (c + d) / (2 * wide), 0), slide = (a, b) => a > 0 ? a : b > 0 ? -b : 0;
+  cam.t = add(add(add(cam.t, u, slide(a - top * back, b - bottom * back)), r, slide(c - wide * back, d - wide * back)), f, -back);
+  limit();
+  before.last = { eye: eyeOf(), az: cam.az, el: cam.el, z: state.z, w: innerWidth, h: innerHeight };
 }
 {
   const c = renderer.domElement, down = new Map();
   let held = null, gap = 0, moved = 0;
-  const at = e => [e.clientX - innerWidth / 2, e.clientY - innerHeight / 2];
+  let wheel = null; // what the turning wheel zooms to, and how much of the turn is left
+  const at = e => [e.clientX - innerWidth / 2, e.clientY - innerHeight / 2 + lift];
   const middle = () => { const v = [...down.values()]; return [(v[0][0] + v[1][0]) / 2, (v[0][1] + v[1][1]) / 2]; };
   c.addEventListener('contextmenu', e => e.preventDefault());
   c.addEventListener('pointerdown', e => {
+    wheel = null;
     c.setPointerCapture(e.pointerId);
     down.set(e.pointerId, at(e)); moved = 0;
     settle();
@@ -857,7 +1068,15 @@ function zoom(x, y, k) {
   });
   const up = e => { down.delete(e.pointerId); };
   c.addEventListener('pointerup', up); c.addEventListener('pointercancel', up);
-  c.addEventListener('wheel', e => { e.preventDefault(); zoom(...at(e), Math.exp(clamp(e.deltaY * (e.deltaMode ? 33 : 1), -240, 240) * 0.0016)); }, { passive: false });
+  c.addEventListener('wheel', e => { 
+    e.preventDefault();
+    const [x, y] = at(e);
+    if (!wheel || Math.hypot(x - wheel.x, y - wheel.y) > 2 || e.timeStamp - wheel.at > 400) wheel = { x, y, to: grip(x, y), left: wheel ? wheel.left : 0 };
+    // Faded layers are passed on the way, so there the aim moves on in time.
+    else if (state.fade) wheel.to = grip(x, y);
+    wheel.at = e.timeStamp;
+    wheel.left += clamp(e.deltaY * (e.deltaMode ? 33 : 1), -240, 240) * 0.0016;
+  }, { passive: false });
   c.addEventListener('dblclick', e => { cam.t = anchor(...at(e)); limit(); });
   const keys = new Set();
   addEventListener('keydown', e => {
@@ -876,6 +1095,11 @@ function zoom(x, y, k) {
     const x = h('a', 'arrowleft') - h('d', 'arrowright'), y = h('w', 'arrowup') - h('s', 'arrowdown'), z = h('q') - h('e');
     if (x || y) pan(cam.t, x * v, y * v);
     if (z) zoom(0, 0, Math.exp(1.5 * s * z));
+    if (wheel?.left) { // spread over a few frames
+      const part = Math.abs(wheel.left) < 1e-3 ? wheel.left : wheel.left * (1 - Math.exp(-18 * s));
+      wheel.left -= part;
+      zoomTo(wheel.to, Math.exp(part));
+    }
     requestAnimationFrame(step);
   };
   requestAnimationFrame(step);
@@ -944,12 +1168,13 @@ function drawMap() {
   const go = p => { cam.t[0] = (p[0] - cx) * dbu; cam.t[1] = (p[1] - cy) * dbu; limit(true); };
   map.el.addEventListener('pointerdown', e => {
     map.el.setPointerCapture(e.pointerId);
-    const p = at(e), near = q => Math.hypot(q[0] - p[0], q[1] - p[1]) * map.k < 9, { a, b } = state.cut;
+    const reach = e.pointerType === 'touch' ? 2.2 : 1; // fingers are less exact
+    const p = at(e), near = q => Math.hypot(q[0] - p[0], q[1] - p[1]) * map.k < 9 * reach, { a, b } = state.cut;
     const l = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1, off = Math.abs((p[0] - a[0]) * (b[1] - a[1]) - (p[1] - a[1]) * (b[0] - a[0])) / l * map.k;
     if (e.shiftKey) { state.cut.a = p; state.cut.b = p; state.cut.on = true; grab = { end: 'b' }; }
     else if (state.cut.on && near(a)) grab = { end: 'a' };
     else if (state.cut.on && near(b)) grab = { end: 'b' };
-    else if (state.cut.on && off < 5) grab = { line: p };
+    else if (state.cut.on && off < 5 * reach) grab = { line: p };
     else { grab = { go: true }; go(p); }
   });
   map.el.addEventListener('pointermove', e => {
@@ -969,12 +1194,21 @@ function drawMap() {
   map.el.addEventListener('pointerup', () => { grab = null; });
 }
 
+// On phones the picture moves up, into the middle of what the bottom panels leave free.
+let lift = 0;
+function raise() {
+  const tops = innerWidth > 640 ? [] : [$('panel'), $('strip')].filter(p => !p.hidden).map(p => p.getBoundingClientRect().top);
+  lift = tops.length ? Math.max(0, Math.round((innerHeight - Math.min(...tops) - $('bar').getBoundingClientRect().bottom) / 2)) : 0;
+  renderer.domElement.style.transform = lift ? `translateY(${-lift}px)` : '';
+}
+
 // ---------------------------------------------------------------- section panel
 const strip = { el: $('strip'), window: null, hits: null, dirty: true };
 function drawStrip() {
   const c = strip.el, on = state.cut.on && state.panel;
   c.hidden = !on;
   $('hud').classList.toggle('up', on);
+  raise();
   if (!on) return;
   const r = Math.min(devicePixelRatio, 2), W = c.clientWidth, H = c.clientHeight, L = cutLine();
   if (c.width !== W * r || c.height !== H * r) { c.width = W * r; c.height = H * r; }
@@ -990,7 +1224,7 @@ function drawStrip() {
   g.fillStyle = '#4f545e'; g.fillRect(0, Y(-sti()), W, H);  // silicon
   hits.forEach((h, s) => {
     const q = solids[s];
-    g.fillStyle = tech.layers[q.layer].color;
+    g.fillStyle = colorOf(s);
     const knee = q.slopeFrom ?? q.z0, sloped = Math.abs(q.sidewall || 0) > 1e-6 && q.z1 > knee + 1e-12;
     for (const [a, b] of h) {
       if (!sloped) { g.fillRect(X(a), Y(q.z1), Math.max(X(b) - X(a), 0.5), Math.max(Y(q.z0) - Y(q.z1), 0.5)); continue; }
@@ -1032,21 +1266,24 @@ function restyle() {
   stack();
   heights();
   world.scale.z = state.z;
-  const x0 = (B[0] - cx) * dbu, y0 = (B[1] - cy) * dbu, x1 = -x0, y1 = -y0, S = -sti() * state.z, mid = zRange()[0] * state.z, lo = mid - deep();
+  const x0 = (B[0] - cx) * dbu, y0 = (B[1] - cy) * dbu, x1 = -x0, y1 = -y0, S = -sti() * state.z, lo = dieBottom();
   // The p-well covers the silicon and has the same sides, so leave those out:
   // coinciding surfaces flicker.
-  const well = solids.findIndex((q, s) => !q.part && shown(s) && usedSolids.includes(s) && tech.layers[q.layer].id === 'pwell'), hi = well < 0 ? S : solids[well].z0 * state.z;
+  // Exploded, the wells have risen and the silicon shows its own top.
+  const well = explode > 0 ? -1 : solids.findIndex((q, s) => !q.part && shown(s) && usedSolids.includes(s) && tech.layers[q.layer].id === 'pwell'), hi = well < 0 ? S : solids[well].z0 * state.z;
   const corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
   const wall = (P, C, z0, z1, a0, a1) => corners.forEach((p, i) => {
     const q = corners[(i + 1) % 4], k = i % 2 ? 0.75 : 1, v = [[...p, z0, a0], [...q, z0, a0], [...q, z1, a1], [...p, z1, a1]];
     for (const j of [0, 1, 2, 0, 2, 3]) { P.push(v[j][0], v[j][1], v[j][2]); C.push(0.2 * k, 0.22 * k, 0.26 * k, v[j][3]); }
   });
   const P = [], C = [], T = [];
-  wall(P, C, mid, hi, 0.4, 0.4); wall(P, C, lo, mid, 0, 0.4);
+  wall(P, C, lo, hi, 0.4, 0.4);
+  for (const j of [0, 1, 2, 0, 2, 3]) { P.push(...corners[j], lo); C.push(0.2, 0.22, 0.26, 0.4); } // back of the die
   if (well < 0) for (const j of [0, 1, 2, 0, 2, 3]) { P.push(...corners[j], hi - 0.01 - size * 1e-4); C.push(0.25, 0.27, 0.32, 0.4); }
   wall(T, [], S, 0, 1, 1);
   setGeometry(substrate, P, C, 4); setGeometry(trench, T);
   substrate.visible = state.substrate; trench.visible = trenchTop.visible = state.trench;
+  layerPlanes();
   trenchTop.scale.set(x1 - x0, y1 - y0, 1);
   stiMat.opacity = tech.translucent ? state.trenchGlass : 0.9;
   strip.dirty = draw = true;
@@ -1082,6 +1319,21 @@ function cutOffset(to) {
 }
 let sync = () => {};
 function el(tag, props = {}, ...kids) { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; }
+// Colour palettes, resolved per layer when the file was written. The first is as exported.
+const swatches = new Map();
+function recolor(colors) {
+  colors.forEach((c, i) => { if (c) tech.layers[i].color = c; });
+  styles.forEach((y, s) => { const c = tech.layers[solids[s].layer].color; y.solid.color.set(c); y.glass.color.set(c); });
+  for (const [l, sw] of swatches) sw.style.background = l.color;
+  startMap(); section(); strip.dirty = draw = true;
+}
+function palettePicker() {
+  const list = meta.palettes || [];
+  const pick = el('select', { ariaLabel: 'Colour palette', title: 'Okabe-Ito and Tol muted stay distinct for colour-blind readers' },
+    ...list.map((p, i) => el('option', { value: i, textContent: p.name })));
+  pick.onchange = () => recolor(list[+pick.value].colors);
+  return el('label', { className: 'check' }, 'Colours ', pick);
+}
 function slider(label, min, max, step, get, set, fmt) {
   const out = el('output', { textContent: fmt(get()) });
   const r = el('input', { type: 'range', min, max, step, value: get(), ariaLabel: label });
@@ -1092,17 +1344,32 @@ function slider(label, min, max, step, get, set, fmt) {
   const p = $('panel');
   p.append(el('h1', { textContent: meta.title }), el('p', { textContent: `Cell ${meta.cell}, process stack ${tech.name}` }));
   p.append(slider('Z scale', 0, 1.7, 0.01, () => Math.log10(state.z), v => state.z = 10 ** v, v => '×' + (10 ** v).toFixed(1)));
+  p.append(slider('Explode', 0, 1.5, 0.02, () => explode, v => { const was = zRange(); explode = v; stack(); followStack(was); }, v => v ? v.toFixed(2) : 'off'));
+  p.lastChild.title = 'Pull the layers above the silicon apart. 1 spreads them over a height equal to the width of the layout.';
   // Cross section controls, right below the title because they are the main tool.
   const pos = el('input', { type: 'range', min: 0, max: 1, step: 0.001, ariaLabel: 'Cut position' });
   pos.oninput = () => { cutOffset(+pos.value); apply(); };
   const kinds = [['Off', null], ['Along X', 'x'], ['Along Y', 'y']].map(([t, v]) => el('button', { textContent: t, onclick: () => setCut(v) }));
   const show = el('input', { type: 'checkbox', checked: true });
-  show.onchange = () => { state.panel = show.checked; strip.dirty = true; };
+  show.onchange = () => { state.panel = show.checked; strip.dirty = true; sync(); };
   const more = el('div', {}, el('div', { className: 'ctl two' }, el('span', { textContent: 'Position' }), pos),
     el('label', { className: 'check' }, show, 'Show the 2D section'),
     el('p', { className: 'hint', textContent: 'Drag the yellow line or its ends in the overview map. Shift-drag there draws a new line at any angle.' }));
   p.append(el('fieldset', {}, el('legend', { textContent: 'Cross section' }), el('div', { className: 'row' }, ...kinds), more));
+  // Every panel can be folded away. Small screens start with the layout alone.
+  const small = innerWidth <= 640 || innerHeight <= 500;
+  const open = { map: !small, controls: !small };
+  const fold = () => {
+    $('map').hidden = !open.map; p.hidden = !open.controls;
+    document.body.classList.toggle('controls', open.controls);
+    strip.dirty = true; sync();
+  };
+  const toggle = (text, id, flip) => { const b = el('button', { textContent: text, onclick: () => { flip(); fold(); } }); b.setAttribute('aria-controls', id); return b; };
+  const bar = [toggle('Map', 'map', () => { open.map = !open.map; }), toggle('Section', 'strip', () => { state.panel = !state.panel; }), toggle('Controls', 'panel', () => { open.controls = !open.controls; })];
+  $('bar').append(...bar);
   sync = () => {
+    [open.map, state.panel, open.controls].forEach((on, i) => bar[i].setAttribute('aria-expanded', on));
+    bar[1].hidden = !state.cut.on; show.checked = state.panel;
     const { a, b, on } = state.cut, k = !on ? 0 : Math.abs(a[1] - b[1]) < 1 ? 1 : Math.abs(a[0] - b[0]) < 1 ? 2 : -1;
     kinds.forEach((q, i) => q.setAttribute('aria-pressed', i === k));
     more.hidden = !on; pos.value = cutOffset();
@@ -1110,16 +1377,24 @@ function slider(label, min, max, step, get, set, fmt) {
   p.append(el('div', { className: 'row' }, ...[['Iso', 30, 35], ['Top', 0, 89.9], ['Front', 0, 10], ['Side', 90, 10]].map(([t, a, e]) => el('button', { textContent: t, onclick: () => { settle(); cam.az = a; cam.el = e; limit(); } })),
     el('button', { textContent: 'Fit', onclick: () => view(30, 35) })));
   const check = (text, on, set) => { const c = el('input', { type: 'checkbox', checked: on }); c.onchange = () => set(c.checked); return [el('label', { className: 'check' }, c, text), c]; };
+  const die = el('input', { type: 'number', min: 0.1, max: 2000, step: 10, value: tech.die_thickness ?? 300, ariaLabel: 'Die thickness in µm', className: 'die', disabled: !tech.die_to_scale || !state.substrate });
+  die.onchange = () => { const v = +die.value; if (v > 0 && v <= 2000) { tech.die_thickness = v; restyle(); section(); place(); } else die.value = tech.die_thickness ?? 300; };
+  const [scaleRow, scale] = check('Die to scale', !!tech.die_to_scale, v => { tech.die_to_scale = v; die.disabled = !v; restyle(); section(); place(); });
+  scaleRow.title = 'Draw the silicon as thick as the die. Off, it is a thin slab under the wells.';
+  scale.disabled = !state.substrate;
   const [glassRow, glassBox] = check('Translucent layers (T)', tech.translucent, v => { tech.translucent = v; mode(); restyle(); });
   p.append(el('fieldset', {}, el('legend', { textContent: 'View' }), glassRow,
     check('Fade layers near the camera', state.fade, v => { state.fade = v; draw = true; })[0],
-    check('Silicon substrate', state.substrate, v => { state.substrate = v; restyle(); section(); })[0]));
+    check('Silicon substrate', state.substrate, v => { state.substrate = v; die.disabled = !v || !tech.die_to_scale; scale.disabled = !v; restyle(); section(); })[0],
+    scaleRow,
+    palettePicker(),
+    el('label', { className: 'check', title: 'Silicon from the surface to the back of the die. Below the wells it is drawn true to size, whatever the Z scale.' }, die, ' Die thickness µm')));
   const used = new Set(topCell.cov.map(c => solids[c.s].layer));
   const tb = el('tbody'), depth = [], boxes = [], head = el('th');
   const opacity = (name, get, set) => { const r = el('input', { type: 'range', min: 0.05, max: 1, step: 0.05, value: get(), ariaLabel: `${name} opacity`, className: 'glass' }); r.oninput = () => { r.title = Math.round(r.value * 100) + ' %'; set(+r.value); restyle(); }; return r; };
   const mode = () => { glassBox.checked = tech.translucent; tb.parentNode?.classList.toggle('see', tech.translucent); head.textContent = tech.translucent ? 'Opacity' : 'Thickness µm'; };
   addEventListener('keydown', e => { if (e.key.toLowerCase() === 't' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.target.matches?.('input[type=number]')) { tech.translucent = !tech.translucent; mode(); restyle(); } });
-  const row = (c, color, name, ...items) => { const sw = el('span', { className: 'sw' }); sw.style.background = color; tb.append(el('tr', {}, el('td', {}, el('label', {}, c, sw, name)), el('td', {}, ...items))); };
+  const row = (c, color, name, ...items) => { const sw = el('span', { className: 'sw' }); sw.style.background = color; tb.append(el('tr', {}, el('td', {}, el('label', {}, c, sw, name)), el('td', {}, ...items))); return sw; };
   for (let i = tech.layers.length - 1; i >= 0; i--) {
     const l = tech.layers[i];
     if (!used.has(i) || flat(l.kind)) continue;
@@ -1134,7 +1409,7 @@ function slider(label, min, max, step, get, set, fmt) {
       apply();
     };
     depth.push([l, n]);
-    row(c, l.color, l.name, n, opacity(l.name, () => l.glass, v => { l.glass = v; }));
+    swatches.set(l, row(c, l.color, l.name, n, opacity(l.name, () => l.glass, v => { l.glass = v; })));
   }
   const tc = el('input', { type: 'checkbox', checked: true });
   tc.onchange = () => { state.trench = tc.checked; restyle(); section(); };
@@ -1143,8 +1418,8 @@ function slider(label, min, max, step, get, set, fmt) {
   p.append(el('div', { className: 'row' }, el('button', { textContent: 'All layers', onclick: () => every(true) }), el('button', { textContent: 'None', onclick: () => every(false) })));
   p.append(el('table', {}, el('thead', {}, el('tr', {}, el('th', { textContent: 'Layer' }), head)), tb));
   mode();
-  p.hidden = false;
-  sync();
+  $('bar').hidden = false;
+  fold();
 }
 function resize() { renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix(); if (map.r !== Math.min(devicePixelRatio, 2)) startMap(); strip.dirty = moved = draw = true; }
 addEventListener('resize', resize);
@@ -1159,7 +1434,7 @@ function place() {
   // Clip planes hug the content so depth precision holds at every zoom level.
   const [z0, z1] = zRange().map(z => z * state.z);
   camera.near = Math.max(cam.d * 0.02, 1e-3);
-  camera.far = cam.d * 2 + Math.hypot(size * 1.5, z1 - z0) * 1.5 + camera.position.length() + deep();
+  camera.far = cam.d * 2 + Math.hypot(size * 1.5, z1 - z0) * 1.5 + camera.position.length() - dieBottom();
   camera.updateProjectionMatrix();
   trenchTop.position.z = -0.004 - cam.d * 2e-4; // just below the surface, or it would cover source and drain
   if (bodyClip.length) bodyPlane.constant = plane.constant - cam.d * tanHalf * 2 / innerHeight;
@@ -1175,4 +1450,5 @@ renderer.setAnimationLoop(t => {
   draw = false;
   place(); seeThrough(); drawMap(); hud();
   renderer.render(scene, camera);
+  placeLabels();
 });

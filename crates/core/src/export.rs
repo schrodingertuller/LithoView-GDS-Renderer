@@ -311,7 +311,7 @@ fn build(sc: &Scene, o: &ModelOpts) -> Result<Model> {
     }
     if o.substrate {
         let r = to_model.rect(&region);
-        let (lo, _) = sc.z_range(o.mask);
+        let lo = sc.die_bottom(o.mask, o.z_scale) / o.z_scale;
         let ring = [[r.x0 as i32, r.y0 as i32], [r.x1 as i32, r.y0 as i32], [r.x1 as i32, r.y1 as i32], [r.x0 as i32, r.y1 as i32]];
         let mut t = Tris::default();
         let flat = [[0.0; 2]; 4];
@@ -389,7 +389,7 @@ fn material(sc: &Scene, l: usize) -> ([f32; 3], f32, f32, f32) {
     }
     let t = &sc.tech.layers[l];
     let metal = matches!(t.kind, Kind::Metal | Kind::Via | Kind::Contact | Kind::Mim);
-    (lin(sc.tech.rgb(l)), t.opacity, if metal { 0.4 } else { 0.0 }, if metal { 0.45 } else { 0.8 })
+    (lin(sc.rgb3(l)), if sc.connector(l) { crate::scene::CONNECTOR_ALPHA } else { t.opacity }, if metal { 0.4 } else { 0.0 }, if metal { 0.45 } else { 0.8 })
 }
 
 /// Writes a model; the extension selects the format (`glb`, `obj` or `stl`).
