@@ -1336,15 +1336,27 @@ impl App {
                 if !present[i] {
                     continue;
                 }
-                let s = match l.kind {
-                    Kind::Poly | Kind::GateOxide => "Gates",
-                    Kind::Diffusion | Kind::Channel => "Device regions",
-                    Kind::Well | Kind::DeepWell => "Wells",
-                    Kind::Active | Kind::Implant => "Masks (top view only)",
-                    Kind::Marker => "Added (top view only)",
-                    // An added layer stays with its neighbours.
-                    Kind::Custom if !section.is_empty() => section,
-                    _ => "Interconnect",
+                let s = if d.s.scene.tech.photonics {
+                    match l.kind {
+                        Kind::Core => "Core",
+                        Kind::Cladding => "Cladding",
+                        Kind::Trench => "Trenches",
+                        Kind::Heater | Kind::Via | Kind::Pad => "Heater metal",
+                        Kind::Marker => "Added (top view only)",
+                        Kind::Custom if !section.is_empty() => section,
+                        _ => "Other",
+                    }
+                } else {
+                    match l.kind {
+                        Kind::Poly | Kind::GateOxide => "Gates",
+                        Kind::Diffusion | Kind::Channel => "Device regions",
+                        Kind::Well | Kind::DeepWell => "Wells",
+                        Kind::Active | Kind::Implant => "Masks (top view only)",
+                        Kind::Marker => "Added (top view only)",
+                        // An added layer stays with its neighbours.
+                        Kind::Custom if !section.is_empty() => section,
+                        _ => "Interconnect",
+                    }
                 };
                 if s != section {
                     section = s;
@@ -1394,6 +1406,10 @@ impl App {
                                 Kind::Diffusion => "Junction depth, shared by all doped regions",
                                 Kind::Channel => "Depth of the inversion layer, shared by all channels",
                                 Kind::Well | Kind::DeepWell => "Depth below the silicon surface",
+                                Kind::Core => "Waveguide thickness. A published default is filled in; 0 means none was found.",
+                                Kind::Cladding => "Cladding thickness. 0 means no published number was found.",
+                                Kind::Heater | Kind::Pad => "Heater-metal thickness. 0 means no published number was found.",
+                                Kind::Trench => "Depth of the etch opening. The drawn polygon is the opening.",
                                 _ => "Thickness. Heights of all layers above follow automatically.",
                             };
                             if ui.add_sized([74.0, 18.0], dv).on_hover_text(tip).changed() {
@@ -2707,8 +2723,11 @@ fn paint_section(paint: &egui::Painter, rect: egui::Rect, sc: &litho_core::scene
         paint.rect_filled(egui::Rect::from_min_max(Pos2::new(rect.left(), y(z1)), rect.right_bottom()), 0.0, c);
     };
     paint.rect_filled(rect, 0.0, rgb(litho_core::image::mix(BG, OXIDE, 0.22)));
-    fill(0.0f64.min(hi), rgb(STI));
-    fill((-sc.tech.sti()).min(hi), rgb(litho_core::image::mix(BG, SILICON, 0.6)));
+    // Photonics oxide is a layer, so the section slabs draw it and the checkbox can hide it.
+    if !sc.tech.photonics {
+        fill(0.0f64.min(hi), rgb(STI));
+        fill((-sc.tech.sti()).min(hi), rgb(litho_core::image::mix(BG, SILICON, 0.6)));
+    }
     for b in &s.slabs {
         paint.add(egui::Shape::convex_polygon(
             vec![

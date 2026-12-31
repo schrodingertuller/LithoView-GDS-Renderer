@@ -626,7 +626,7 @@ impl Gpu {
                     t1 = -1.0;
                 }
             }
-            if t1 > t0 {
+            if t1 > t0 && !sc.tech.photonics {
                 if f.substrate {
                     let c = SILICON.map(|v| (v as f32 * 0.6) as u8);
                     quad([at(t0, deep), at(t1, deep), at(t1, sti), at(t0, sti)], c, 255, n);
@@ -669,7 +669,7 @@ impl Gpu {
         };
         let trench = (f.trench * 254.0) as u8;
         let mut tops = vec![];
-        if f.substrate {
+        if f.substrate && !sc.tech.photonics {
             // The p-well covers the silicon and has the same sides, so leave those out:
             // coinciding surfaces flicker.
             // Exploded, the wells have risen and the silicon shows its own top.
@@ -681,7 +681,7 @@ impl Gpu {
                 tops.push((sti - 0.01 - f.camera.distance * 1e-4, SILICON, 105));
             }
         }
-        if f.look.trench {
+        if !sc.tech.photonics && f.look.trench {
             wall(sti, 0.0, STI, trench, trench);
             // Just below the surface, or it would cover source and drain.
             tops.push((-0.004 - f.camera.distance * 1e-4, STI, trench));
